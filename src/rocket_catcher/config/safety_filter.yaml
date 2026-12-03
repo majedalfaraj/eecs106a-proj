@@ -1,0 +1,32 @@
+# safety_filter (module 7): the ONLY node that publishes to /forward_velocity_controller/commands.
+# Workspace box / min radius / frames come from robot.yaml (shared params).
+# All limits are starting values: tune on the real arm with `ros2 topic echo /catcher/safety/status`.
+safety_filter:
+  ros__parameters:
+    rate_hz: 125.0                 # output rate; publishes ALWAYS (zeros when idle)
+    status_rate_hz: 2.0            # /catcher/safety/status is also sent on every change
+
+    max_joint_speed: 1.0           # rad/s, whole vector scaled so max |qdot_i| <= this (Lab 7 send_velocity)
+    max_joint_accel: 4.0           # rad/s^2, normal ramp limit on each joint velocity
+    stop_decel: 8.0                # rad/s^2, firmer ramp used while stopping (watchdog / latch / workspace)
+
+    watchdog_timeout: 0.05         # s, no controller command for this long -> decelerate to 0
+    joint_state_timeout: 0.1       # s, no /joint_states for this long -> zeros right away
+
+    workspace_enabled: true
+    lookahead: 0.1                 # s, predict grasp_tcp this far ahead (also used by the joint-limit damper)
+    workspace_damping: 0.001       # damping of the least-squares workspace correction (dls_inverse lambda)
+
+    # Joint position limits (rad), UR7E_JOINT_NAMES order:
+    # [shoulder_pan, shoulder_lift, elbow, wrist_1, wrist_2, wrist_3].
+    # Defaults = ur_description ur7e joint_limits.yaml: +-2pi everywhere, elbow +-pi. Shrink to taste.
+    joint_limits_enabled: true
+    joint_min: [-6.283185307179586, -6.283185307179586, -3.141592653589793, -6.283185307179586, -6.283185307179586, -6.283185307179586]
+    joint_max: [6.283185307179586, 6.283185307179586, 3.141592653589793, 6.283185307179586, 6.283185307179586, 6.283185307179586]
+
+    # Controller switching (what Lab 7's switch_controllers() did with the CLI)
+    switch_controllers: true
+    velocity_controller: forward_velocity_controller
+    trajectory_controller: scaled_joint_trajectory_controller
+    switch_service: /controller_manager/switch_controller
+    switch_timeout: 2.0            # s, how long shutdown waits for the service before the CLI fallback

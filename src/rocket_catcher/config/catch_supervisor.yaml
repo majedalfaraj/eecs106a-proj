@@ -1,0 +1,34 @@
+# catch_supervisor (module 9): the catch state machine. All values are starting values: tune on the arm.
+catch_supervisor:
+  ros__parameters:
+    auto_start: false               # true: leave INIT as soon as the gripper is open (no 'g' needed)
+    tick_rate: 50.0                 # Hz, state machine update rate
+    mode_publish_rate: 2.0          # Hz, re-publish /catcher/mode (it is also published on every transition)
+    keyboard: true                  # read single keys g/r/x/c from the terminal when stdin is a TTY
+    log_dir: '~/.ros/catcher_logs'  # transition CSV goes to <log_dir>/catch_log_<YYYYmmdd_HHMMSS>.csv
+
+    # SEARCH -> TRACK: rocket seen steadily
+    search_min_detection: 0.8       # RocketState.detection_rate needed
+    search_confirm_time: 0.3        # s, continuously
+
+    # rocket lost (RocketState invalid or measurement older than this)
+    lost_timeout: 0.3               # s, in TRACK
+    lost_timeout_approach: 0.5      # s, in APPROACH (depth drops out close to the rocket)
+    stale_timeout: 0.5              # s without Readiness / RocketState / GripperReference in TRACK..VERIFY -> SEARCH
+
+    standoff_eps: 0.003             # m, APPROACH -> CLAMP when the reference standoff is below this
+    clamp_timeout: 2.0              # s, CLAMP waits this long for 'closed'
+    verify_timeout: 1.5             # s, VERIFY waits this long for 'holding' / 'missed'
+    brake_done_speed: 0.005         # m/s, BRAKE -> HOLD when |v_ff + w_ff x p_d| is below this
+    brake_min_time: 0.2             # s, minimum time in BRAKE
+    retreat_done_standoff: 0.095    # m, RETREAT done at this standoff (just under d0) with the gripper open
+    retreat_timeout: 3.0            # s, RETREAT ends after this regardless
+    max_retries: 5                  # consecutive misses before parking in SEARCH until 'g'
+
+    fault_statuses: ['latched']     # safety status strings that force SAFE_STOP
+    safety_reset_grace: 1.0         # s after 'reset' to ignore a stale 'latched' status
+
+    # gripper open/close requests refused by gripper_manager (success=false) or failed calls are re-sent
+    # while the current state still wants that action
+    gripper_retry_backoff: 0.2      # s between retries
+    gripper_max_retries: 5          # retries per request

@@ -1,0 +1,20 @@
+# readiness_monitor (module 5): lock-on checks before APPROACH / during APPROACH.
+# All thresholds are starting values: tune them on the real arm with `ros2 topic echo /catcher/readiness`.
+readiness_monitor:
+  ros__parameters:
+    rate_hz: 100.0                  # publish rate of /catcher/readiness
+
+    # Pass thresholds (pass if value < max, detection_rate >= min)
+    position_error_max: 0.02        # m, |p_d - p_tcp|
+    orientation_error_max_deg: 10.0 # deg, angle of R_d R_tcp^T (converted to rad in the node)
+    relative_speed_max: 0.10        # m/s, |pdot_d - pdot_tcp|
+    measurement_age_max: 0.15       # s (one dropped frame + latency is ~0.12 s), RocketState.measurement_age
+    measurement_age_relaxed: 0.40   # s, used instead in APPROACH when standoff < blind_standoff
+    detection_rate_min: 0.90        # share of recent frames with a detection
+    fit_residual_max: 0.01          # m, RocketState.fit_residual
+    rocket_speed_max: 0.5           # m/s, |RocketState.velocity|
+
+    hold_time: 0.5                  # s, all checks must pass this long for ready
+    abort_factor: 1.5               # abort when value > abort_factor * max (detection_rate < min / abort_factor)
+    blind_standoff: 0.04            # m, below this standoff the camera is too close for depth
+    stale_timeout: 0.2              # s, inputs older than this -> ready=false, abort=true

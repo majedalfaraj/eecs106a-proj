@@ -1,0 +1,36 @@
+# rocket_detector: color + aligned depth -> /catcher/rocket/measurement (base_link).
+# Shared values (base_frame, camera_frame, rocket_radius, camera_min_depth, camera_max_depth)
+# come from robot.yaml; the defaults declared in the node equal robot.yaml.
+rocket_detector:
+  ros__parameters:
+    # --- HSV profile -------------------------------------------------------------
+    # The file <profile_dir>/<rocket_profile>.yaml (written by hsv_tuner, key s) is used first,
+    # then the package's config/rockets/<rocket_profile>.yaml. A profile FILE overrides the
+    # h_min..min_area_px values below at startup; these are only the fallback when no file exists.
+    # After startup they can be changed live: ros2 param set /rocket_detector h_min 3
+    rocket_profile: orange
+    profile_dir: ~/rocket_profiles
+    h_min: 5               # starting value (OpenCV hue 0..179; h_min > h_max wraps through 0 for red)
+    h_max: 22              # starting value
+    s_min: 120             # starting value
+    s_max: 255             # starting value
+    v_min: 80              # starting value
+    v_max: 255             # starting value
+    morph_kernel: 5        # starting value, px (open + close kernel; <= 1 disables)
+    min_area_px: 150       # starting value, smallest blob accepted as the rocket
+
+    # --- 3D measurement ----------------------------------------------------------
+    max_points: 2000                 # starting value, max deprojected pixels per frame
+    mad_k: 3.0                       # starting value, keep |Z - median| <= mad_k * 1.4826 * MAD
+    mad_min_band: 0.01               # starting value, m, never reject depths this close to the median
+    min_depth_points: 50             # starting value, fewer good depth points -> close-range fallback
+    pushback_scale: 1.0              # starting value, centroid pushed back pushback_scale * rocket_radius
+    fallback_max_age: 2.0            # starting value, s, reuse the last good depth at most this long
+    fallback_min_elongation_2d: 2.0  # starting value, fallback uses the 2D axis only if the blob is this elongated
+    depth_scale: 0.001               # m per unit of 16UC1 depth (RealSense: mm). 32FC1 depth is taken as metres.
+
+    # --- I/O -----------------------------------------------------------------------
+    sync_slop: 0.02        # starting value, s, color/depth ApproximateTimeSynchronizer slop
+    sync_queue: 10         # starting value
+    tf_timeout: 0.02       # starting value, s, wait for TF at the image stamp before using the latest
+    publish_debug: false   # true -> overlay image on /catcher/detector/debug

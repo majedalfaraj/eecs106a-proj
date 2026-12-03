@@ -1,0 +1,31 @@
+# rocket_estimator (module 3): sliding-window weighted least-squares fit of the rocket centroid.
+# latency_tau (the prediction horizon) is shared and lives in robot.yaml.
+# All values are starting values: tune on the real setup (watch fit_residual / detection_rate in
+# `ros2 topic echo /catcher/rocket/state` and the 'estimator' markers in RViz).
+rocket_estimator:
+  ros__parameters:
+    rate_hz: 100.0              # RocketState publish rate
+    publish_markers: true       # debug MarkerArray on /catcher/markers (namespace 'estimator')
+    marker_rate_hz: 10.0        # markers are for humans: 10 Hz is plenty
+
+    # Sliding window / fit
+    window_sec: 0.25            # s of image time kept in the fit
+    min_points: 4               # points needed for valid = true
+    accel_min_points: 5         # below this: constant-velocity fit
+    accel_min_span: 0.1         # s, time spread needed to fit an acceleration
+    vel_min_span: 0.02          # s, time spread needed to fit a velocity
+    max_condition: 10000.0      # max condition number of the time-normalised design matrix
+    accel_min_t: 3.0            # keep a0 on an axis only if |a0|/std(a0) >= this (0 = always fit a0)
+    no_depth_weight: 0.3        # weight of depth_valid=false samples
+    max_accel: 20.0             # m/s^2, clamp on |a0|
+
+    # Outlier gate
+    gate_min: 0.05              # m
+    gate_k: 4.0                 # gate = max(gate_min, gate_k * fit_residual)
+    gate_max_rejections: 5      # consecutive rejections before re-locking on the new position
+
+    # Timing
+    detection_window: 0.5       # s, window for detection_rate
+    max_extrapolation: 0.3      # s, max prediction past the newest sample
+    lost_timeout: 0.3           # s without accepted data -> valid = false
+    reset_after: 1.0            # s without accepted data -> window cleared

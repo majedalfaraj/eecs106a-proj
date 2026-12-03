@@ -1,0 +1,27 @@
+# tracking_controller: Lab 7 workspace PID + feedforward on grasp_tcp (see controller_core.py).
+# All values are starting values: tune on the arm. Gains can be changed live, e.g.
+#   ros2 param set /tracking_controller Kp_lin 2.5
+# Plot the error with: rqt_plot /catcher/controller/error/data[6] /catcher/controller/error/data[7]
+tracking_controller:
+  ros__parameters:
+    rate_hz: 100.0          # control timer (Lab 7 used ~10 Hz nominal)
+
+    # V_s = V_ff + Kp eta + Kd d(eta)/dt + Ki nu, separate translational / rotational rows.
+    # Lab 7 used one gain for all rows: Kp = 7, Kd = 0.2 s, Ki = 10, alpha = 0.8 at 10 Hz.
+    Kp_lin: 3.0             # 1/s   (closed-loop time constant 1/Kp ~ 0.33 s)
+    Kp_ang: 2.0             # 1/s
+    Ki_lin: 0.3             # 1/s^2 (acts like +Ki*0.5 s of extra Kp for a constant error)
+    Ki_ang: 0.2             # 1/s^2
+    Kd_lin: 0.05            # s
+    Kd_ang: 0.02            # s
+    alpha: 0.98             # integral leak per tick; at 100 Hz = ~0.5 s memory, same as Lab 7's 0.8 at 10 Hz
+    i_limit_lin: 0.05       # m/s,   anti-windup clamp on |Ki nu| (translation)
+    i_limit_ang: 0.1        # rad/s, anti-windup clamp on |Ki nu| (rotation)
+    d_filter_tau: 0.03      # s, first-order low-pass on the derivative (camera noise)
+    dls_lambda: 0.02        # damped least squares: qdot = J^T (J J^T + lambda^2 I)^-1 V_s
+
+    # Publish zero velocity when the inputs go quiet for longer than this.
+    ref_timeout: 0.1            # s, GripperReference
+    joint_state_timeout: 0.1    # s, /joint_states
+
+    use_feedforward: true   # false = Lab 7 section 3.4.2 experiment (feedback only, lags a moving target)

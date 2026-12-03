@@ -1,0 +1,14 @@
+# PLACEHOLDER orange foam rocket profile. These numbers are guesses, not measurements:
+# re-tune under the lab lighting with `ros2 run rocket_catcher hsv_tuner` (click the rocket,
+# adjust the sliders, press s) - the tuned copy goes to ~/rocket_profiles/orange.yaml and is
+# found before this one.
+# OpenCV HSV: hue 0..179, sat/val 0..255. h_min > h_max means the hue range wraps through 0 (red).
+name: orange
+h_min: 5
+h_max: 22
+s_min: 120
+s_max: 255
+v_min: 80
+v_max: 255
+morph_kernel: 5
+min_area_px: 150

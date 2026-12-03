@@ -1,0 +1,11 @@
+# hsv_tuner: interactive HSV profile tuning (OpenCV window). Keys: s save, p print params, q quit.
+hsv_tuner:
+  ros__parameters:
+    image_topic: /camera/camera/color/image_raw
+    profile_dir: ~/rocket_profiles    # profiles are saved here as <profile_name>.yaml
+    profile_name: orange
+    detector_node: /rocket_detector   # used by the printed `ros2 param set` commands
+    seed_h_margin: 10                 # starting value, hue +- around a clicked pixel (0..179 scale)
+    seed_s_margin: 60                 # starting value
+    seed_v_margin: 60                 # starting value
+    seed_patch_radius: 3              # starting value, px, clicked patch is (2r+1)^2

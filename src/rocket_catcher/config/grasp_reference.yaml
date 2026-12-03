@@ -1,0 +1,23 @@
+# grasp_reference (module 4). Shared values (approach_axis, closing_axis, grasp_offset, workspace_*,
+# rocket_mass, frames) come from robot.yaml.
+grasp_reference:
+  ros__parameters:
+    rate_hz: 100.0
+    standoff_d0: 0.10          # m, standoff d while tracking (starting value)
+    approach_time: 1.0         # s, APPROACH: d -> 0 with min-jerk (starting value)
+    retreat_time: 0.8          # s, RETREAT: 0 -> d0 with min-jerk (starting value)
+    n_filter_tau: 0.2          # s, low-pass time constant on the approach direction n (starting value)
+    use_omega_ff: 0.0          # scale on the rocket tilt rate in the feedforward; Lab 7 used 0. Try 1.0 later (starting value)
+    brake_decel: 0.5           # m/s^2, BRAKE deceleration; peak force on the rocket = rocket_mass * brake_decel (starting value)
+    min_horizontal_dist: 0.05  # m, grasp point closer than this to the base z-axis -> keep the previous n (starting value)
+    min_axis_z: 0.3            # rocket axis with |a_z| below this counts as "horizontal" -> keep the previous n (starting value)
+    blend_time: 0.5            # s, min-jerk blend from the old reference to a new target that jumped (starting value)
+    blend_min_jump: 0.01       # m, smaller position jumps are not blended (starting value)
+    blend_min_angle: 0.05      # rad, smaller orientation jumps are not blended (starting value)
+    state_timeout: 0.2         # s, a RocketState older than this is treated as invalid (starting value)
+    target_frame: grasp_target # TF child of base_link showing g_d in RViz
+    # Search pose override (default: empty = capture base_link <- grasp_tcp from TF when the node starts,
+    # so free-drive the arm to a good viewing pose first). Uncomment to fix it instead
+    # (empty lists are left out here because ROS 2 yaml param files can't hold an empty list).
+    # search_xyz: [0.0, 0.40, 0.55]
+    # search_quat: [0.0, 1.0, 0.0, 0.0]   # x, y, z, w (Lab 7 "gripper pointing down")
