@@ -18,6 +18,12 @@ rocket_estimator:
     accel_min_t: 3.0            # keep a0 on an axis only if |a0|/std(a0) >= this (0 = always fit a0)
     no_depth_weight: 0.3        # weight of depth_valid=false samples
     max_accel: 20.0             # m/s^2, clamp on |a0|
+    # Supervisor modes in which the fit is at most constant velocity (no acceleration term): near the grasp
+    # the gripper covers the rocket and the creeping centroid looks like an acceleration. 'APPROACH' can be
+    # added, but the model switch at TRACK -> APPROACH makes the velocity of a swinging rocket jump
+    # (relative_speed abort right away in sim); the blind commit already covers the last cm of APPROACH.
+    constant_velocity_modes: ['CLAMP']
+    use_mode: true              # subscribe to /catcher/mode (false: never cap the order)
 
     # Outlier gate
     gate_min: 0.05              # m

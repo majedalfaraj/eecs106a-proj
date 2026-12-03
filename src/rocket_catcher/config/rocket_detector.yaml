@@ -1,5 +1,5 @@
 # rocket_detector: color + aligned depth -> /catcher/rocket/measurement (base_link).
-# Shared values (base_frame, camera_frame, rocket_radius, camera_min_depth, camera_max_depth)
+# Shared values (base_frame, camera_frame, rocket_radius, rocket_length, camera_min_depth, camera_max_depth)
 # come from robot.yaml; the defaults declared in the node equal robot.yaml.
 rocket_detector:
   ros__parameters:
@@ -28,6 +28,18 @@ rocket_detector:
     fallback_max_age: 2.0            # starting value, s, reuse the last good depth at most this long
     fallback_min_elongation_2d: 2.0  # starting value, fallback uses the 2D axis only if the blob is this elongated
     depth_scale: 0.001               # m per unit of 16UC1 depth (RealSense: mm). 32FC1 depth is taken as metres.
+
+    # --- split blob (a gripper finger in front of the rocket cuts it in two) -----------
+    blob_merge_fraction: 0.1         # starting value, also merge pieces >= this share of the largest blob (0 = largest only)
+    blob_merge_max_gap_px: 150.0     # starting value, px, ... if they are at most this far from it (0 = no limit)
+
+    # --- close-range fallback from the apparent size (rocket_radius / rocket_length from robot.yaml) ---
+    size_depth_fallback: true        # starting value, false = always reuse the last good depth (old behaviour)
+    size_depth_min_slices: 5         # starting value, clean 2 px width slices needed for a size depth
+    size_depth_min_z: 0.03           # starting value, m, smaller size depths are rejected
+    size_depth_modes: ['SEARCH', 'TRACK', 'RETREAT']   # starting value, modes that may use it (not APPROACH/CLAMP:
+                                     # the fingers cover the rocket there and the stale depth is fine)
+    use_mode: true                   # subscribe to /catcher/mode (needed for size_depth_modes; no mode = old fallback)
 
     # --- I/O -----------------------------------------------------------------------
     sync_slop: 0.02        # starting value, s, color/depth ApproximateTimeSynchronizer slop

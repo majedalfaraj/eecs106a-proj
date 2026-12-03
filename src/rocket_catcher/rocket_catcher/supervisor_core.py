@@ -78,6 +78,8 @@ class SupervisorParams:
     stale_timeout: float = 0.5           # starting value: s without Readiness/RocketState/Reference = stale
     fault_statuses: Tuple[str, ...] = ('latched',)  # safety status strings that force SAFE_STOP
     safety_reset_grace: float = 1.0      # starting value: s after 'reset' during which an old fault is ignored
+    blind_standoff: float = 0.04         # starting value (robot.yaml): m, APPROACH standoff below which a lost
+                                         # rocket no longer ends the attempt (the gripper hides it; committed)
 
 
 @dataclass
@@ -398,8 +400,16 @@ class SupervisorCore:
     def _g_rocket_lost(self):
         return self._rocket_lost(self.p.lost_timeout)
 
+    def _blind(self):
+        """APPROACH reference standoff below blind_standoff: the gripper housing hides the rocket.
+        The attempt is committed: readiness_monitor only aborts on a target jump / bad pose there,
+        and a lost rocket does not send us back to SEARCH (stale inputs and SAFE_STOP still do)."""
+        i = self._in
+        return (self._reference_fresh_for(APPROACH) and math.isfinite(i.standoff)
+                and i.standoff < self.p.blind_standoff)
+
     def _g_rocket_lost_approach(self):
-        return self._rocket_lost(self.p.lost_timeout_approach)
+        return not self._blind() and self._rocket_lost(self.p.lost_timeout_approach)
 
     def _g_ready(self):
         # Never start an approach with closed jaws.

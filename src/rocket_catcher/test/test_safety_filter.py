@@ -13,7 +13,11 @@ Q0 = np.array([0.1, -1.2, 1.3, -1.5, -1.5, 0.2])   # a generic, non-singular UR7
 P_INSIDE = np.array([0.40, 0.10, 0.50])             # well inside the robot.yaml box
 
 
+BOX_MAX = (0.70, 0.70, 0.90)   # the wall tests below were written for a +x wall at 0.70 (robot.yaml now has 0.90)
+
+
 def make(**kw):
+    kw.setdefault('workspace_max', BOX_MAX)
     return SafetyFilter(**kw)
 
 
@@ -257,3 +261,30 @@ def test_output_always_finite_and_bounded():
         if st != 'no_joint_states':
             assert np.max(np.abs(out - prev)) <= 8.0 * 0.1 + 1e-9   # dt is clamped to max_dt
         prev = out
+
+
+# ----------------------------------------------------------------------------- default (placeholder) box
+def test_default_box_matches_robot_yaml_and_leaves_room_past_the_rocket():
+    """The rocket hangs ~0.70 m in front of the base and the hand moves it ~10 cm further: the +x wall
+    must not sit on it (it used to be exactly 0.70 and clamped the final approach)."""
+    import inspect
+    import os
+
+    import yaml
+
+    from rocket_catcher.grasp_reference_core import GraspReference
+    cfg = os.path.join(os.path.dirname(__file__), '..', 'config', 'robot.yaml')
+    with open(cfg) as f:
+        rp = yaml.safe_load(f)['/**']['ros__parameters']
+    f_def = SafetyFilter()
+    ref_defaults = inspect.signature(GraspReference.__init__).parameters
+    for key in ('workspace_min', 'workspace_max'):
+        np.testing.assert_allclose(getattr(f_def, key), rp[key])
+        np.testing.assert_allclose(ref_defaults[key].default, rp[key])
+    assert rp['workspace_max'][0] >= 0.80
+    # tcp at x = 0.72 (past the old wall) pushing outward: the default filter leaves it alone
+    p = np.array([0.72, 0.0, 0.50])
+    cmd = qdot_for([0.2, 0.0, 0.0], p=p)
+    cmd = cmd * min(1.0, 0.8 / np.max(np.abs(cmd)))
+    safe, active = SafetyFilter(joint_limits_enabled=False).workspace_filter(Q0, p, cmd)
+    assert not active and np.allclose(safe, cmd)

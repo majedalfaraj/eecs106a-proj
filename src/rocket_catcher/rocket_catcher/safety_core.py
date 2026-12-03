@@ -98,7 +98,7 @@ class SafetyFilter:
 
     def __init__(self, max_joint_speed=1.0, max_joint_accel=4.0, stop_decel=8.0,
                  watchdog_timeout=0.05, lookahead=0.1,
-                 workspace_min=(-0.70, -0.70, 0.10), workspace_max=(0.70, 0.70, 0.90),
+                 workspace_min=(-0.70, -0.70, 0.10), workspace_max=(0.90, 0.70, 0.90),
                  workspace_min_radius=0.25, workspace_enabled=True, workspace_damping=0.001,
                  joint_limits_enabled=True, joint_min=UR7E_JOINT_MIN, joint_max=UR7E_JOINT_MAX,
                  max_dt=0.1, twists=UR7E_TWISTS):

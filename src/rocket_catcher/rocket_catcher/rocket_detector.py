@@ -5,6 +5,8 @@ the math is documented there.
 
   subscribes  topics.COLOR_IMAGE + topics.ALIGNED_DEPTH (ApproximateTimeSynchronizer, sync_slop)
               topics.COLOR_INFO (intrinsics K, cached)
+              topics.MODE (CatcherMode, MODE_QOS; only if use_mode) -> core.set_mode, which gates the
+              size-depth fallback (size_depth_modes)
   TF          g_base_cam = base_frame <- camera_frame at the IMAGE stamp (latest TF as a fallback)
   publishes   topics.MEASUREMENT for EVERY synchronized frame (detected=false when no rocket,
               so the estimator can compute a detection rate); header.stamp = image stamp
@@ -30,12 +32,12 @@ from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
 from tf2_ros import Buffer, TransformListener
 
-from catcher_interfaces.msg import RocketMeasurement
+from catcher_interfaces.msg import CatcherMode, RocketMeasurement
 from rocket_catcher import topics
 from rocket_catcher.detector_core import DetectorParams, RocketDetectorCore, depth_scale_for_encoding
 from rocket_catcher.hsv_core import (PROFILE_INT_FIELDS, HSVProfile, blob_stats, draw_blob,
                                      find_profile_path, load_profile, package_rocket_dir)
-from rocket_catcher.ros_utils import lookup_g, np_to_point, np_to_vec3, stamp_to_sec
+from rocket_catcher.ros_utils import MODE_QOS, lookup_g, np_to_point, np_to_vec3, stamp_to_sec
 
 DEBUG_IMAGE = '/catcher/detector/debug'   # sensor_msgs/Image, bgr8 overlay (only if publish_debug)
 
@@ -49,10 +51,14 @@ class RocketDetector(Node):
         # ---- detector params (defaults = DetectorParams = config yaml)
         d = DetectorParams()
         for f in dataclasses.fields(DetectorParams):
-            self.declare_parameter(f.name, getattr(d, f.name))
-        # camera_min_depth 0.20, camera_max_depth 1.50, rocket_radius 0.015 (robot.yaml);
+            v = getattr(d, f.name)
+            self.declare_parameter(f.name, list(v) if isinstance(v, tuple) else v)   # tuple -> string array
+        # camera_min_depth 0.20, camera_max_depth 1.50, rocket_radius 0.015, rocket_length 0.15 (robot.yaml);
         # max_points 2000, mad_k 3.0, mad_min_band 0.01, min_depth_points 50, pushback_scale 1.0,
-        # fallback_max_age 2.0, fallback_min_elongation_2d 2.0 (all starting values)
+        # fallback_max_age 2.0, fallback_min_elongation_2d 2.0, blob_merge_fraction 0.1,
+        # blob_merge_max_gap_px 150.0, size_depth_fallback True, size_depth_min_slices 5,
+        # size_depth_min_z 0.03, size_depth_modes ['SEARCH', 'TRACK', 'RETREAT'] (all starting values)
+        self.use_mode = bool(self.declare_parameter('use_mode', True).value)
         self.depth_scale = float(self.declare_parameter('depth_scale', 0.001).value)  # m per 16UC1 unit
         sync_slop = float(self.declare_parameter('sync_slop', 0.02).value)            # starting value, s
         sync_queue = int(self.declare_parameter('sync_queue', 10).value)              # starting value
@@ -69,6 +75,8 @@ class RocketDetector(Node):
             {f: self.get_parameter(f).value for f in PROFILE_INT_FIELDS}, name=self.profile_name)
         self.core = RocketDetectorCore(DetectorParams(
             **{f.name: f.type(self.get_parameter(f.name).value) for f in dataclasses.fields(DetectorParams)}))
+        if self.use_mode:   # supervisor mode gates the size-depth fallback (optional: no mode = old fallback)
+            self.create_subscription(CatcherMode, topics.MODE, self._on_mode, MODE_QOS)
         self.add_on_set_parameters_callback(self._on_set_parameters)
         self._load_profile_file()
 
@@ -142,11 +150,18 @@ class RocketDetector(Node):
         if det['max_points'] < 3 or det['min_depth_points'] < 3:
             return SetParametersResult(successful=False, reason='max_points and min_depth_points must be >= 3')
         self.profile = HSVProfile(**prof)
+        det['size_depth_modes'] = tuple(str(m) for m in det['size_depth_modes'])
+        if det['blob_merge_fraction'] < 0 or det['blob_merge_max_gap_px'] < 0:
+            return SetParametersResult(successful=False, reason='blob_merge_* must be >= 0')
         self.core.params = DetectorParams(**det)
         self.depth_scale, self.publish_debug = depth_scale, publish_debug
         return SetParametersResult(successful=True)
 
     # ------------------------------------------------------------------ callbacks
+    def _on_mode(self, msg):
+        if msg.state != self.core.mode:
+            self.core.set_mode(msg.state)
+
     def _on_info(self, msg):
         K = np.array(msg.k, dtype=float).reshape(3, 3)
         if K[0, 0] > 0 and K[1, 1] > 0:

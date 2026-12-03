@@ -136,3 +136,49 @@ def test_shipped_orange_profile_loads():
     here = os.path.dirname(os.path.abspath(__file__))
     prof = load_profile(os.path.join(here, '..', 'config', 'rockets', 'orange.yaml'))
     assert prof == HSVProfile()       # yaml placeholder == dataclass defaults == node defaults
+
+
+# ----------------------------------------------------------------------------- split blob (gripper finger)
+GRAY = (128, 128, 128)
+
+
+def split_scene(finger_u, distractor_at=None):
+    """Horizontal rocket 300 x 40 px at v = 240 (u 170..470), a gray finger 30 px wide crossing it at finger_u."""
+    img = np.full((H, W, 3), (60, 110, 60), np.uint8)
+    cv2.rectangle(img, (170, 220), (469, 259), ORANGE, -1)
+    cv2.rectangle(img, (finger_u - 15, 150), (finger_u + 14, 330), GRAY, -1)
+    if distractor_at is not None:
+        cv2.circle(img, distractor_at, 25, ORANGE, -1)
+    return img
+
+
+def test_largest_only_flips_between_the_pieces_of_a_split_rocket():
+    """The finger moves a few px: 'largest component only' jumps from one piece to the other."""
+    b1 = blob_stats(find_rocket_blob(split_scene(310), HSVProfile())[0])   # left piece bigger
+    b2 = blob_stats(find_rocket_blob(split_scene(330), HSVProfile())[0])   # right piece bigger
+    assert abs(b1.u - b2.u) > 100
+
+
+def test_fragment_merge_gives_a_stable_centroid():
+    for finger_u in (300, 310, 320, 330, 340):
+        blob, _ = find_rocket_blob(split_scene(finger_u), HSVProfile(), merge_fraction=0.1, merge_max_gap_px=150)
+        b = blob_stats(blob)
+        assert abs(b.v - 239.5) < 1.0
+        assert abs(b.u - 319.5) < 12.0, finger_u        # the finger hides 30 of 300 px, both pieces kept
+        assert b.area_px == pytest.approx(270 * 40, rel=0.05)
+
+
+def test_fragment_merge_ignores_small_or_far_pieces():
+    # a same-color disc (area ~1960 px, > 10 % of a piece) 100+ px below the rocket
+    img = split_scene(320, distractor_at=(320, 420))
+    blob, _ = find_rocket_blob(img, HSVProfile(), merge_fraction=0.1, merge_max_gap_px=100)
+    assert blob[420, 320] == 0 and blob[240, 200] > 0 and blob[240, 440] > 0
+    # no gap limit: it would be merged ...
+    blob, _ = find_rocket_blob(img, HSVProfile(), merge_fraction=0.1, merge_max_gap_px=0)
+    assert blob[420, 320] > 0
+    # ... unless it is too small relative to the largest piece
+    blob, _ = find_rocket_blob(img, HSVProfile(), merge_fraction=0.5, merge_max_gap_px=0)
+    assert blob[420, 320] == 0
+    # merge_fraction 0 = old behaviour (largest component only)
+    blob, _ = find_rocket_blob(img, HSVProfile(), merge_fraction=0.0)
+    assert (blob[240, 200] > 0) != (blob[240, 440] > 0)

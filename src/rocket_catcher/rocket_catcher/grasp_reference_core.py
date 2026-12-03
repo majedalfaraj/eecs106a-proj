@@ -173,7 +173,7 @@ class GraspReference:
     """
 
     def __init__(self, grasp_offset=-0.03, approach_axis='z', closing_axis='y',
-                 workspace_min=(-0.70, -0.70, 0.10), workspace_max=(0.70, 0.70, 0.90),
+                 workspace_min=(-0.70, -0.70, 0.10), workspace_max=(0.90, 0.70, 0.90),
                  workspace_min_radius=0.25, standoff_d0=0.10, approach_time=1.0, retreat_time=0.8,
                  n_filter_tau=0.2, use_omega_ff=0.0, brake_decel=0.5,
                  min_horizontal_dist=0.05, min_axis_z=0.3,

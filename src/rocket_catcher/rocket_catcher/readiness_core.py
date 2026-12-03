@@ -8,6 +8,7 @@ The eight checks (in this order everywhere, also in Readiness.check_names):
 
   name               value x                                   pass if
   position_error     |p_d - p_tcp|                              x <  position_error_max
+                     (per_axis_position_error: see "Per-axis position tolerance" below)
   orientation_error  angle of R_d R_tcp^T                       x <  orientation_error_max (rad)
   relative_speed     |pdot_d - pdot_tcp|                        x <  relative_speed_max
   measurement_age    RocketState.measurement_age                x <  measurement_age_max
@@ -49,12 +50,38 @@ Score (0 = at/over the abort limit, 1 = perfect):
 Close-range relaxation: during APPROACH with GripperReference.standoff < blind_standoff the
 camera is inside its minimum depth range, so measurements get sparse; measurement_age is
 then compared to measurement_age_relaxed (its abort limit becomes A * measurement_age_relaxed).
+
+Blind commit (blind_commit, on by default): in the last cm of APPROACH the gripper housing hides
+the rocket, the detection rate drops and the estimate gets old. Backing off there throws away an
+almost finished grasp, and the rocket cannot get far in the ~0.4 s left, so below blind_standoff
+the monitor COMMITS: only the checks in blind_abort_checks may still abort (default
+position_error, orientation_error, reachable: a large jump of the target or a bad gripper pose),
+and a stale / invalid rocket state does not abort. "Large" for the position: in this zone the
+housing covers part of the rocket, so the visible centroid creeps along the body by 1-2 cm and the
+arm lags the last cm of the min-jerk standoff ramp; the normal abort limit (abort_factor *
+position_error_max = 3 cm) then fires on attempts that would have succeeded. So position_error
+aborts there only when |p_d - p_tcp| > blind_position_error_abort (default 5 cm: a yanked rocket
+jumps much more, and the open jaws only reach ~4 cm to each side). A stale reference, stale joint states or a
+missing tcp TF still abort (that is the arm's own data), and the safety filter / SAFE_STOP work as
+always. The result has 'committed' = True while this applies.
+
+Per-axis position tolerance (per_axis_position_error, off by default, try it on the arm): the gripper does not need
+the same accuracy in every direction. The error is expressed in the DESIRED gripper frame,
+e = R_d^T (p_d - p_tcp), and split along the approach axis (into the jaws: the rocket must end
+up between the fingertips), the closing axis (the jaws open ~85 mm around a 30 mm rocket, so
+this one can be looser) and the remaining axis along the rocket (the body is long). The check
+value is the normalised ratio
+    rho = max(|e_approach| / position_error_max_approach, |e_closing| / position_error_max_closing,
+              |e_along| / position_error_max_along)
+which passes if rho < 1 and aborts if rho > abort_factor (score 1 - rho / abort_factor).
+The reported position_error stays the plain norm |p_d - p_tcp|; position_error_ratio is added.
 """
 import math
 
 import numpy as np
 
 from catcher_kinematics import UR7E_TWISTS, rotation_error_angle, spatial_jacobian
+from rocket_catcher.grasp_reference_core import parse_axis
 
 # Order of Readiness.check_names / check_passed.
 CHECK_NAMES = ('position_error', 'orientation_error', 'relative_speed', 'measurement_age',
@@ -62,6 +89,12 @@ CHECK_NAMES = ('position_error', 'orientation_error', 'relative_speed', 'measure
 
 # Modes in which ready / abort may be true.
 ACTIVE_MODES = ('TRACK', 'APPROACH')
+
+# Checks that may still abort in the blind commit zone (default of blind_abort_checks).
+BLIND_ABORT_CHECKS = ('position_error', 'orientation_error', 'reachable')
+
+# Input problems that are about the arm's own data: they abort even in the blind commit zone.
+ARM_PROBLEMS = ('stale_reference', 'reference_inactive', 'stale_joint_states', 'no_tcp_tf')
 
 # Small tolerance so "held for exactly hold_time" counts despite float rounding of tick times.
 _TIME_EPS = 1e-9
@@ -97,9 +130,16 @@ class ReadinessMonitor:
     def __init__(self, position_error_max=0.02, orientation_error_max=math.radians(10.0),
                  relative_speed_max=0.10, measurement_age_max=0.10, measurement_age_relaxed=0.40,
                  detection_rate_min=0.90, fit_residual_max=0.01, rocket_speed_max=0.5,
-                 hold_time=0.5, abort_factor=1.5, blind_standoff=0.04, stale_timeout=0.2):
+                 hold_time=0.5, abort_factor=1.5, blind_standoff=0.04, stale_timeout=0.2,
+                 blind_commit=True, blind_abort_checks=BLIND_ABORT_CHECKS, blind_position_error_abort=0.05,
+                 per_axis_position_error=False, position_error_max_approach=0.02,
+                 position_error_max_closing=0.025, position_error_max_along=0.03,
+                 approach_axis='z', closing_axis='y'):
         if abort_factor < 1.0:
             raise ValueError('abort_factor must be >= 1 (abort limit outside the pass threshold)')
+        unknown = set(blind_abort_checks) - set(CHECK_NAMES)
+        if unknown:
+            raise ValueError(f'blind_abort_checks: unknown check names {sorted(unknown)}')
         self.position_error_max = float(position_error_max)
         self.orientation_error_max = float(orientation_error_max)
         self.relative_speed_max = float(relative_speed_max)
@@ -112,6 +152,20 @@ class ReadinessMonitor:
         self.abort_factor = float(abort_factor)
         self.blind_standoff = float(blind_standoff)
         self.stale_timeout = float(stale_timeout)
+        self.blind_commit = bool(blind_commit)
+        self.blind_abort_checks = tuple(str(c) for c in blind_abort_checks)
+        self.blind_position_error_abort = float(blind_position_error_abort)
+        self.per_axis_position_error = bool(per_axis_position_error)
+        ia, _ = parse_axis(approach_axis)
+        ic, _ = parse_axis(closing_axis)
+        if ia == ic:
+            raise ValueError('approach_axis and closing_axis must be different axes')
+        # tolerance along gripper axis x, y, z (index = axis); the remaining axis is "along the rocket"
+        self.axis_tol = np.full(3, float(position_error_max_along))
+        self.axis_tol[ia] = float(position_error_max_approach)
+        self.axis_tol[ic] = float(position_error_max_closing)
+        if self.per_axis_position_error and np.any(self.axis_tol <= 0.0):
+            raise ValueError('per-axis position tolerances must be > 0')
 
         self._pass_since = None   # time the current all-pass streak started (None = not passing)
         self._last_mode = None
@@ -181,6 +235,7 @@ class ReadinessMonitor:
 
         # ---- raw values (NaN when the input needed is missing)
         position_error = orientation_error = relative_speed = nan
+        position_ratio = nan
         standoff = nan
         reachable = False
         if ref_dict is not None:
@@ -191,6 +246,8 @@ class ReadinessMonitor:
                 g = np.asarray(tcp_pose_4x4, dtype=float)
                 position_error = float(np.linalg.norm(g_d[:3, 3] - g[:3, 3]))
                 orientation_error = float(rotation_error_angle(g_d[:3, :3], g[:3, :3]))
+                e_grip = g_d[:3, :3].T @ (g_d[:3, 3] - g[:3, 3])     # error in the desired gripper frame
+                position_ratio = float(np.max(np.abs(e_grip) / self.axis_tol))
             if tcp_point_velocity is not None:
                 pdot_d = reference_point_velocity(g_d[:3, 3], ref_dict['twist_ff'])
                 relative_speed = float(np.linalg.norm(pdot_d - np.asarray(tcp_point_velocity, dtype=float)))
@@ -202,14 +259,19 @@ class ReadinessMonitor:
             fit_residual = float(rocket_dict['fit_residual'])
             rocket_speed = float(np.linalg.norm(np.asarray(rocket_dict['velocity'], dtype=float)))
 
-        # ---- close-range relaxation of the age threshold
+        # ---- close-range relaxation of the age threshold (and the blind commit zone)
         age_thr = self.measurement_age_max
-        if mode == 'APPROACH' and math.isfinite(standoff) and standoff < self.blind_standoff:
+        blind = mode == 'APPROACH' and math.isfinite(standoff) and standoff < self.blind_standoff
+        if blind:
             age_thr = self.measurement_age_relaxed
 
         # ---- the eight checks: (passed, abort, score)
+        if self.per_axis_position_error:
+            pos_check = self._upper_check(position_ratio, 1.0)
+        else:
+            pos_check = self._upper_check(position_error, self.position_error_max)
         results = [
-            self._upper_check(position_error, self.position_error_max),
+            pos_check,
             self._upper_check(orientation_error, self.orientation_error_max),
             self._upper_check(relative_speed, self.relative_speed_max),
             self._upper_check(measurement_age, age_thr),
@@ -236,7 +298,17 @@ class ReadinessMonitor:
             held_time = 0.0
 
         ready = all_pass and held_time >= self.hold_time - _TIME_EPS
-        abort = stale or any_abort
+        committed = blind and self.blind_commit
+        if committed:
+            # only the arm's own data and the blind_abort_checks may still abort; the position error
+            # with its own (larger) limit: only a real jump of the target counts
+            blind_aborts = [r[1] for n, r in zip(CHECK_NAMES, results)
+                            if n in self.blind_abort_checks and n != 'position_error']
+            if 'position_error' in self.blind_abort_checks:
+                blind_aborts.append(not (position_error <= self.blind_position_error_abort))   # NaN aborts
+            abort = any(p in ARM_PROBLEMS for p in problems) or any(blind_aborts)
+        else:
+            abort = stale or any_abort
         if mode not in ACTIVE_MODES:
             ready = False
             abort = False
@@ -259,4 +331,6 @@ class ReadinessMonitor:
             'abort': bool(abort),
             'stale': stale,
             'failed': failed,
+            'position_error_ratio': position_ratio,
+            'committed': bool(committed),
         }

@@ -29,9 +29,17 @@
     grasp_offset: -0.03        # m along the axis from the centroid (negative = toward the tail, away from the line at the nose)
 
     # Safe workspace box for grasp_tcp in base_link (m). PLACEHOLDER: set from the real table layout.
+    # +x goes to 0.90 (was 0.70): the rocket hangs ~0.70 m in front of the base and the hand moves it
+    # up to ~10 cm further out, so a 0.70 wall clamped the final approach. 0.90 is about the UR7e reach
+    # (0.85 m) plus part of the tool; shrink it again if the table / people are closer than that.
     workspace_min: [-0.70, -0.70, 0.10]
-    workspace_max: [0.70, 0.70, 0.90]
+    workspace_max: [0.90, 0.70, 0.90]
     workspace_min_radius: 0.25   # keep the tool at least this far from the base z-axis (horizontal distance)
+
+    # APPROACH standoff (m) below which the camera is too close for depth and the gripper housing hides the
+    # rocket: readiness_monitor commits to the grasp (no abort on detection rate / age) and catch_supervisor
+    # does not count the rocket as lost. Starting value.
+    blind_standoff: 0.04
 
     # Camera stream. PLACEHOLDER until the resolution is chosen; check the D435 minimum depth for it.
     camera_width: 640

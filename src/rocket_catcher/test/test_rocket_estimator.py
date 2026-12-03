@@ -224,3 +224,53 @@ def test_axis_sign_alignment():
     s = est.state(0.5)
     np.testing.assert_allclose(s.axis, a_true, atol=1e-9)
     np.testing.assert_allclose(s.angular_velocity, 0.0, atol=1e-9)
+
+
+# ----------------------------------------------------------------------------- constant velocity in APPROACH / CLAMP
+def creeping_rocket(est, shift=0.006, n_shift=3):
+    """Static rocket whose visible centroid creeps by `shift` over the last n_shift frames (the gripper
+    starts to cover it). Returns the newest image time."""
+    ts = frames(0.0, 0.5)
+    for k, t in enumerate(ts):
+        off = shift * min(max(k - (len(ts) - 1 - n_shift), 0), n_shift) / n_shift
+        est.add_measurement(t, True, P0 + np.array([0.0, off, 0.0]), UP, True)
+    return ts[-1]
+
+
+def test_constant_velocity_modes_cap_the_fit_order():
+    assert EstimatorParams().constant_velocity_modes == ('CLAMP',)
+    est = RocketEstimator(EstimatorParams(latency_tau=0.0, constant_velocity_modes=('APPROACH', 'CLAMP')))
+    ts = frames(0.0, 0.5)
+    feed(est, ts, lambda t: const_acc(t)[0])
+    assert est.state(ts[-1]).fit_order == 2           # no mode known: quadratic as before
+    est.set_mode('TRACK')
+    assert est.state(ts[-1]).fit_order == 2
+    for mode in ('APPROACH', 'CLAMP'):
+        est.set_mode(mode)
+        s = est.state(ts[-1])
+        assert s.fit_order == 1 and not np.any(s.acceleration)
+    est.set_mode('VERIFY')
+    assert est.state(ts[-1]).fit_order == 2           # cache dropped on every mode change
+    est = RocketEstimator(EstimatorParams(latency_tau=0.0, constant_velocity_modes=('TRACK',)))
+    feed(est, ts, lambda t: const_acc(t)[0])
+    est.set_mode('APPROACH')
+    assert est.state(ts[-1]).fit_order == 2
+    est.set_mode('TRACK')
+    assert est.state(ts[-1]).fit_order == 1
+
+
+def test_creeping_centroid_gives_small_velocity_in_approach():
+    """~6 mm centroid creep in the last frames: the quadratic fit reads a velocity close to the readiness
+    relative_speed_max (0.10 m/s); the constant-velocity fit (CLAMP by default) stays far below it."""
+    v = {}
+    for mode in ('TRACK', 'APPROACH', 'CLAMP'):
+        est = RocketEstimator(EstimatorParams(latency_tau=0.0))      # default: CLAMP only
+        est.set_mode(mode)
+        t = creeping_rocket(est)
+        v[mode] = float(np.linalg.norm(est.state(t).velocity))
+    assert v['TRACK'] > 0.05 and v['APPROACH'] == pytest.approx(v['TRACK'])
+    assert v['CLAMP'] < 0.03
+    assert v['CLAMP'] < 0.4 * v['TRACK']
+    est = RocketEstimator(EstimatorParams(latency_tau=0.0, constant_velocity_modes=('APPROACH', 'CLAMP')))
+    est.set_mode('APPROACH')
+    assert float(np.linalg.norm(est.state(creeping_rocket(est)).velocity)) < 0.03

@@ -29,6 +29,9 @@ class ReadinessMonitorNode(Node):
         # Shared (robot.yaml)
         self.declare_parameter('base_frame', topics.BASE_FRAME)
         self.declare_parameter('tcp_frame', topics.TCP_FRAME)
+        self.declare_parameter('approach_axis', 'z')                # PLACEHOLDER in robot.yaml
+        self.declare_parameter('closing_axis', 'y')                 # PLACEHOLDER in robot.yaml
+        self.declare_parameter('blind_standoff', 0.04)              # starting value (m), robot.yaml (shared with the supervisor)
         # Own (config/readiness_monitor.yaml)
         self.declare_parameter('rate_hz', 100.0)
         self.declare_parameter('position_error_max', 0.02)          # starting value (m)
@@ -41,8 +44,15 @@ class ReadinessMonitorNode(Node):
         self.declare_parameter('rocket_speed_max', 0.5)             # starting value (m/s)
         self.declare_parameter('hold_time', 0.5)                    # starting value (s)
         self.declare_parameter('abort_factor', 1.5)                 # starting value
-        self.declare_parameter('blind_standoff', 0.04)              # starting value (m)
         self.declare_parameter('stale_timeout', 0.2)                # starting value (s)
+        self.declare_parameter('blind_commit', True)                # starting value
+        self.declare_parameter('blind_abort_checks',
+                               ['position_error', 'orientation_error', 'reachable'])  # starting value
+        self.declare_parameter('blind_position_error_abort', 0.05)  # starting value (m)
+        self.declare_parameter('per_axis_position_error', False)    # starting value
+        self.declare_parameter('position_error_max_approach', 0.02)  # starting value (m)
+        self.declare_parameter('position_error_max_closing', 0.025)  # starting value (m)
+        self.declare_parameter('position_error_max_along', 0.03)     # starting value (m)
 
         p = lambda name: self.get_parameter(name).value  # noqa: E731
         self.base_frame = p('base_frame')
@@ -60,6 +70,15 @@ class ReadinessMonitorNode(Node):
             abort_factor=p('abort_factor'),
             blind_standoff=p('blind_standoff'),
             stale_timeout=p('stale_timeout'),
+            blind_commit=p('blind_commit'),
+            blind_abort_checks=[str(c) for c in p('blind_abort_checks')],
+            blind_position_error_abort=p('blind_position_error_abort'),
+            per_axis_position_error=p('per_axis_position_error'),
+            position_error_max_approach=p('position_error_max_approach'),
+            position_error_max_closing=p('position_error_max_closing'),
+            position_error_max_along=p('position_error_max_along'),
+            approach_axis=p('approach_axis'),
+            closing_axis=p('closing_axis'),
         )
 
         # Latest inputs (receipt times on the node clock, used for the stale check)
@@ -71,6 +90,7 @@ class ReadinessMonitorNode(Node):
         self.joint_time = None
         self.last_ready = None
         self.last_abort = None
+        self.last_committed = False
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -139,6 +159,11 @@ class ReadinessMonitorNode(Node):
         msg.ready = bool(r['ready'])
         msg.abort = bool(r['abort'])
         self.pub.publish(msg)
+
+        if r['committed'] != self.last_committed:
+            if r['committed']:
+                self.get_logger().info(f"[{self.mode}] standoff below blind_standoff: committed to the grasp")
+            self.last_committed = r['committed']
 
         # Log only on flips of ready / abort
         if r['ready'] != self.last_ready or r['abort'] != self.last_abort:

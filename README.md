@@ -10,7 +10,7 @@ Implementation rules and conventions: [docs/CONTRACTS.md](docs/CONTRACTS.md)
 
 ## Status (v1, 2026-12-03)
 
-- Done and unit-tested: all nodes and the kinematics library (178 + 23 tests, no ROS needed). The node wrappers have not been run under real ROS yet.
+- Done and unit-tested: all nodes and the kinematics library (202 + 23 tests, no ROS needed). The node wrappers have not been run under real ROS yet.
 
 ## Packages
 
@@ -78,8 +78,8 @@ python3 -m pytest -q src/catcher_kinematics/test src/rocket_catcher/test
 Everything marked `PLACEHOLDER` in `src/rocket_catcher/config/robot.yaml`, in particular:
 - `tcp_xyz` (fingertip center from `wrist_3_link`) and `camera_xyz` / `camera_rpy` (wrist camera mount)
 - `approach_axis` / `closing_axis` (which way the jaws close in the gripper frame)
-- rocket length, radius, mass, and `grasp_offset`
-- `workspace_min` / `workspace_max` for the real table layout
+- rocket length, radius, mass, and `grasp_offset` (radius and length also set the detector's close-range size-depth fallback)
+- `workspace_min` / `workspace_max` for the real table layout (the +x wall must stay clear of where the rocket hangs)
 - camera resolution / `camera_min_depth`, and `latency_tau` (measure on the arm)
 - `close_time` / `open_time` in `gripper_manager.yaml`
 

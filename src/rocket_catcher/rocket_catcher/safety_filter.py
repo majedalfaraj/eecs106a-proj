@@ -60,7 +60,7 @@ class SafetyFilterNode(Node):
         self.declare_parameter('base_frame', topics.BASE_FRAME)
         self.declare_parameter('tcp_frame', topics.TCP_FRAME)
         self.declare_parameter('workspace_min', [-0.70, -0.70, 0.10])
-        self.declare_parameter('workspace_max', [0.70, 0.70, 0.90])
+        self.declare_parameter('workspace_max', [0.90, 0.70, 0.90])
         self.declare_parameter('workspace_min_radius', 0.25)
 
         gp = lambda name: self.get_parameter(name).value  # noqa: E731

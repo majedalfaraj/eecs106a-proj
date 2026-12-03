@@ -16,5 +16,21 @@ readiness_monitor:
 
     hold_time: 0.5                  # s, all checks must pass this long for ready
     abort_factor: 1.5               # abort when value > abort_factor * max (detection_rate < min / abort_factor)
-    blind_standoff: 0.04            # m, below this standoff the camera is too close for depth
+    # blind_standoff (m) is shared with catch_supervisor and lives in robot.yaml
     stale_timeout: 0.2              # s, inputs older than this -> ready=false, abort=true
+
+    # Blind commit: in APPROACH below blind_standoff the gripper hides the rocket. Then only these checks may
+    # still abort (a large jump of the target, a bad gripper pose); detection rate / age / a stale rocket
+    # state do not. Stale reference / joint states / tcp TF and the safety filter still stop the attempt.
+    blind_commit: true
+    blind_abort_checks: ['position_error', 'orientation_error', 'reachable']
+    blind_position_error_abort: 0.05   # m, |p_d - p_tcp| abort limit in the blind zone (the visible centroid creeps
+                                       # and the arm lags the last cm; only a real jump of the target should abort)
+
+    # Per-axis position tolerance in the desired gripper frame (instead of |p_d - p_tcp| < position_error_max):
+    # pass if |e_approach| < max_approach AND |e_closing| < max_closing AND |e_along| < max_along
+    # (along = the rocket axis). The jaws open ~85 mm around a 30 mm rocket, so the closing axis can be looser.
+    per_axis_position_error: false     # starting value, try true on the arm
+    position_error_max_approach: 0.02  # m, along approach_axis (into the jaws)
+    position_error_max_closing: 0.025  # m, along closing_axis
+    position_error_max_along: 0.03     # m, along the rocket

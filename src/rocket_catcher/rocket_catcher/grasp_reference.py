@@ -34,7 +34,7 @@ class GraspReferenceNode(Node):
         self.declare_parameter('grasp_offset', -0.03)
         self.declare_parameter('rocket_mass', 0.010)
         self.declare_parameter('workspace_min', [-0.70, -0.70, 0.10])
-        self.declare_parameter('workspace_max', [0.70, 0.70, 0.90])
+        self.declare_parameter('workspace_max', [0.90, 0.70, 0.90])
         self.declare_parameter('workspace_min_radius', 0.25)
 
         # This node's parameters (config/grasp_reference.yaml).

@@ -566,3 +566,63 @@ def test_wants_gripper_hook():
     assert s.core.wants_gripper('open') and not s.core.wants_gripper('close')
     s.step('x')
     assert not s.core.wants_gripper('open') and not s.core.wants_gripper('close')  # SAFE_STOP
+
+
+# --------------------------------------------------------------------------- blind commit in APPROACH
+def test_lost_rocket_below_blind_standoff_does_not_end_the_attempt():
+    s = Sim()                                   # blind_standoff 0.04
+    s.to_approach()
+    s.step()                                    # reference now made for APPROACH
+    s.i.standoff = 0.02
+    s.i.rocket_valid = False                    # gripper housing hides the rocket
+    s.i.rocket_measurement_age = 0.8
+    s.run(0.3)
+    assert s.state == APPROACH
+    s.i.standoff = 0.002
+    s.step()
+    assert s.state == CLAMP
+    assert s.core.retry_count == 0
+
+
+def test_lost_rocket_above_blind_standoff_still_counts():
+    s = Sim(blind_standoff=0.04)
+    s.to_approach()
+    s.step()
+    s.i.standoff = 0.06
+    s.i.rocket_valid = False
+    s.step()
+    assert s.state == SEARCH
+
+
+def test_blind_needs_a_reference_made_for_approach():
+    """Right after TRACK -> APPROACH the reference still carries TRACK: no blind commit from a stale standoff."""
+    s = Sim()
+    s.to_track()
+    s.i.standoff = 0.0                          # (a TRACK reference would never say this; worst case)
+    s.i.ready = True
+    s.follow_mode = False
+    s.i.reference_mode = TRACK
+    s.step()
+    assert s.state == APPROACH
+    s.i.rocket_valid = False
+    s.step()
+    assert s.state == SEARCH
+
+
+def test_blind_commit_keeps_abort_and_safety():
+    s = Sim()
+    s.to_approach()
+    s.step()
+    s.i.standoff = 0.02
+    s.i.abort = True                            # readiness still aborts on a jump / bad pose
+    s.step()
+    assert s.state == RETREAT
+    s = Sim()
+    s.to_approach()
+    s.step()
+    s.i.standoff = 0.02
+    s.i.rocket_valid = False
+    s.i.safety_rx = s.t
+    s.i.safety_status = 'latched'
+    s.step()
+    assert s.state == SAFE_STOP

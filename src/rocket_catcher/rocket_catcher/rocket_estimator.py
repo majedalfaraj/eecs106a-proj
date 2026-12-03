@@ -5,6 +5,8 @@ Thin ROS wrapper around estimator_core.RocketEstimator (all the math and its exp
          time (header.stamp), so camera/processing delay does not distort velocities.
   * pub  topics.ROCKET_STATE  (catcher_interfaces/RocketState) at rate_hz (100 Hz). header.stamp =
          now + prediction_horizon, i.e. the time the predicted state is FOR; frame_id = base_link.
+  * sub  topics.MODE          (catcher_interfaces/CatcherMode, MODE_QOS; only if use_mode): passed to
+         the core, which fits constant velocity only in constant_velocity_modes (default CLAMP).
   * pub  topics.DEBUG_MARKERS (visualization_msgs/MarkerArray, namespace 'estimator') at
          marker_rate_hz (10 Hz): measured point (red), predicted point (green, orange if invalid),
          velocity arrow (blue, displacement over VEL_ARROW_SEC), rocket axis arrow (yellow).
@@ -15,10 +17,10 @@ from rclpy.node import Node
 from std_msgs.msg import ColorRGBA
 from visualization_msgs.msg import Marker, MarkerArray
 
-from catcher_interfaces.msg import RocketMeasurement, RocketState
+from catcher_interfaces.msg import CatcherMode, RocketMeasurement, RocketState
 from rocket_catcher import topics
 from rocket_catcher.estimator_core import EstimatorParams, RocketEstimator
-from rocket_catcher.ros_utils import (np_to_point, np_to_vec3, point_to_np, sec_to_stamp,
+from rocket_catcher.ros_utils import (MODE_QOS, np_to_point, np_to_vec3, point_to_np, sec_to_stamp,
                                       stamp_to_sec, vec3_to_np)
 
 VEL_ARROW_SEC = 0.25   # the velocity arrow shows where the rocket goes in this long (drawing only)
@@ -50,6 +52,8 @@ class RocketEstimatorNode(Node):
         self.declare_parameter('max_extrapolation', d.max_extrapolation)    # starting value
         self.declare_parameter('lost_timeout', d.lost_timeout)              # starting value
         self.declare_parameter('reset_after', d.reset_after)                # starting value
+        self.declare_parameter('constant_velocity_modes', list(d.constant_velocity_modes))  # starting value
+        self.declare_parameter('use_mode', True)          # subscribe to /catcher/mode (optional)
         # --- shared params (robot.yaml), same defaults
         self.declare_parameter('latency_tau', 0.08)       # starting value (PLACEHOLDER in robot.yaml)
         self.declare_parameter('base_frame', topics.BASE_FRAME)
@@ -74,6 +78,7 @@ class RocketEstimatorNode(Node):
             max_extrapolation=float(gp('max_extrapolation')),
             lost_timeout=float(gp('lost_timeout')),
             reset_after=float(gp('reset_after')),
+            constant_velocity_modes=tuple(str(m) for m in gp('constant_velocity_modes')),
         )
         self.core = RocketEstimator(params)
         self.base_frame = gp('base_frame')
@@ -82,6 +87,8 @@ class RocketEstimatorNode(Node):
         self._last_state = None
 
         self.sub = self.create_subscription(RocketMeasurement, topics.MEASUREMENT, self.on_measurement, 10)
+        if gp('use_mode'):
+            self.mode_sub = self.create_subscription(CatcherMode, topics.MODE, self.on_mode, MODE_QOS)
         self.pub = self.create_publisher(RocketState, topics.ROCKET_STATE, 10)
         self.timer = self.create_timer(1.0 / float(gp('rate_hz')), self.on_timer)
         self.marker_pub = None
@@ -92,6 +99,9 @@ class RocketEstimatorNode(Node):
 
     def now_sec(self):
         return self.get_clock().now().nanoseconds * 1e-9
+
+    def on_mode(self, msg):
+        self.core.set_mode(msg.state)
 
     def on_measurement(self, msg):
         self.core.add_measurement(stamp_to_sec(msg.header.stamp), bool(msg.detected),

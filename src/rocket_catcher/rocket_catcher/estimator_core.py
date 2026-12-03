@@ -30,6 +30,20 @@ when the data supports it:
     accel_min_t = 0 disables the test (always quadratic).
 |a0| is then clamped to max_accel and p0, v0 are refit with that a0 held fixed.
 
+Constant velocity near the grasp (constant_velocity_modes)
+----------------------------------------------------------
+Close to the grasp the gripper covers more and more of the rocket, so the visible centroid creeps
+by a few mm per frame although the rocket barely moves. A quadratic fit reads such a creep at the
+end of the window as an acceleration and its endpoint velocity jumps (a ~6 mm shift became
+~0.16 m/s, enough for a relative_speed abort). In the supervisor modes listed in
+constant_velocity_modes the fit order is capped at 1 (constant velocity, a0 = 0). The node passes
+the mode with set_mode(); mode None (no supervisor, or use_mode false) never caps.
+Default: CLAMP only. Adding APPROACH is possible, but switching the model at the TRACK -> APPROACH
+transition makes the velocity jump for a swinging rocket (the constant-velocity fit gives the
+window-average velocity, ~a * window / 2 behind: 0.15 m/s in a simulated swing), which itself
+trips the relative_speed abort right at the start of the approach. Below blind_standoff the
+readiness monitor no longer aborts on relative_speed anyway (blind commit).
+
 Prediction (latency compensation)
 ---------------------------------
 The image that produced the newest sample is old by the time the arm acts on it (camera +
@@ -78,6 +92,7 @@ class EstimatorParams:
     max_extrapolation: float = 0.3      # starting value: s, cap on how far past the newest sample we predict
     lost_timeout: float = 0.3           # starting value: s without accepted data -> valid = False
     reset_after: float = 1.0            # starting value: s without accepted data -> window cleared
+    constant_velocity_modes: tuple = ('CLAMP',)  # starting value: modes with fit order <= 1 (see docstring)
 
 
 @dataclass
@@ -136,6 +151,18 @@ class RocketEstimator:
         self._rejections = 0       # consecutive gate rejections
         self._last_accepted_t = None  # survives a window reset, so measurement_age stays meaningful
         self._fit_cache = None
+        self.mode = None           # supervisor mode (CatcherMode.state), None = unknown
+
+    def set_mode(self, mode):
+        """Latest supervisor mode; in constant_velocity_modes the fit has no acceleration term."""
+        mode = None if mode is None else str(mode)
+        if mode != self.mode:
+            self.mode = mode
+            self._fit_cache = None   # the model order may change
+
+    def max_order(self):
+        """Highest fit order allowed in the current mode (1 in constant_velocity_modes, else 2)."""
+        return 1 if (self.mode is not None and self.mode in tuple(self.p.constant_velocity_modes)) else 2
 
     # ------------------------------------------------------------------ input
     def reset(self):
@@ -213,6 +240,7 @@ class RocketEstimator:
             order = 1
         else:
             order = 2
+        order = min(order, self.max_order())
         sc = span if span > 0 else 1.0
         s = dt / sc
         A_full = np.column_stack([np.ones(n), s, 0.5 * s * s])

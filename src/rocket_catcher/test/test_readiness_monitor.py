@@ -142,7 +142,9 @@ def test_unreachable_aborts_and_scores_zero():
 
 
 def test_relaxed_age_near_standoff_zero():
-    mon = ReadinessMonitor(hold_time=0.0)
+    # blind_commit=False: with the (default) blind commit the age no longer aborts at all below
+    # blind_standoff, see test_blind_commit_* below
+    mon = ReadinessMonitor(hold_time=0.0, blind_commit=False)
     # age 0.3 s: way past 1.5 * 0.10, but below the relaxed 0.4 s when the gripper is almost on the rocket
     r = tick(mon, 0.0, mode='APPROACH', ref_kw={'standoff': 0.0}, rocket_kw={'measurement_age': 0.3})
     assert r['check_passed'][CHECK_NAMES.index('measurement_age')]
@@ -240,3 +242,110 @@ def test_tcp_point_velocity_matches_finite_difference():
         p = lambda qq: (prod_exp(UR7E_TWISTS, qq) @ g_st0)[:3, 3]  # noqa: E731
         fd = (p(q + h * qdot) - p(q - h * qdot)) / (2 * h)
         assert np.allclose(tcp_point_velocity(q, qdot, p(q)), fd, atol=1e-6)
+
+
+# ----------------------------------------------------------------------------- blind commit
+@pytest.mark.parametrize('rocket_kw', [
+    {'detection_rate': 0.2},
+    {'measurement_age': 0.9},
+    {'valid': False},
+    {'fit_residual': 0.05},
+    {'velocity': np.array([0.0, 0.0, 0.9])},
+])
+def test_blind_commit_ignores_rocket_side_aborts(rocket_kw):
+    mon = ReadinessMonitor()
+    r = tick(mon, 0.0, mode='APPROACH', ref_kw={'standoff': 0.02}, rocket_kw=rocket_kw)
+    assert r['committed'] and not r['abort']
+    # the same numbers abort above blind_standoff, or with the commit switched off
+    assert tick(mon, 0.01, mode='APPROACH', ref_kw={'standoff': 0.05}, rocket_kw=rocket_kw)['abort']
+    off = ReadinessMonitor(blind_commit=False)
+    r = tick(off, 0.0, mode='APPROACH', ref_kw={'standoff': 0.02}, rocket_kw=rocket_kw)
+    assert r['abort'] and not r['committed']
+
+
+def test_blind_commit_ignores_a_stale_rocket_state_but_not_the_arm_data():
+    mon = ReadinessMonitor(stale_timeout=0.2)
+    g = g_ref()
+    ref = make_ref(1.0, standoff=0.01)
+    r = mon.update(1.0, 'APPROACH', ref, make_rocket(0.5), g, np.zeros(3), joint_time=1.0)
+    assert r['committed'] and not r['abort'] and 'stale_rocket_state' in r['failed']
+    assert not mon.update(1.0, 'APPROACH', ref, None, g, np.zeros(3), joint_time=1.0)['abort']
+    # the arm's own inputs still abort
+    assert mon.update(1.0, 'APPROACH', make_ref(0.5, standoff=0.01), make_rocket(1.0), g, np.zeros(3),
+                      joint_time=1.0)['abort']
+    assert mon.update(1.0, 'APPROACH', ref, make_rocket(1.0), g, np.zeros(3), joint_time=0.5)['abort']
+    assert mon.update(1.0, 'APPROACH', ref, make_rocket(1.0), None, np.zeros(3), joint_time=1.0)['abort']
+    assert mon.update(1.0, 'APPROACH', make_ref(1.0, standoff=0.01, active=False), make_rocket(1.0), g,
+                      np.zeros(3), joint_time=1.0)['abort']
+
+
+def test_blind_commit_still_aborts_on_a_position_jump_pose_or_unreachable():
+    mon = ReadinessMonitor()
+    blind = {'standoff': 0.02}
+    g_jump = g_ref().copy()
+    g_jump[2, 3] += 0.06                      # target jumped 6 cm (> blind_position_error_abort 5 cm)
+    r = tick(mon, 0.0, mode='APPROACH', ref_kw=blind, rocket_kw={'detection_rate': 0.2}, g_tcp=g_jump)
+    assert r['committed'] and r['abort']
+    # 4 cm: would abort outside the blind zone (> 1.5 * 2 cm), but not when committed
+    g_4 = g_ref().copy()
+    g_4[2, 3] += 0.04
+    assert not tick(mon, 0.005, mode='APPROACH', ref_kw=blind, g_tcp=g_4)['abort']
+    assert tick(mon, 0.006, mode='APPROACH', ref_kw={'standoff': 0.06}, g_tcp=g_4)['abort']
+    assert tick(ReadinessMonitor(blind_position_error_abort=0.03), 0.0, mode='APPROACH', ref_kw=blind,
+                g_tcp=g_4)['abort']
+    g_tilt = g_ref() @ make_g(exp_so3([math.radians(20.0), 0.0, 0.0]), [0, 0, 0])
+    assert tick(mon, 0.01, mode='APPROACH', ref_kw=blind, g_tcp=g_tilt)['abort']
+    assert tick(mon, 0.02, mode='APPROACH', ref_kw={'standoff': 0.02, 'reachable': False})['abort']
+    # a 2.5 cm error is inside the abort band: no abort
+    g_band = g_ref().copy()
+    g_band[2, 3] += 0.025
+    assert not tick(mon, 0.03, mode='APPROACH', ref_kw=blind, g_tcp=g_band)['abort']
+    # blind_abort_checks is configurable (here: nothing but reachable may abort)
+    mon = ReadinessMonitor(blind_abort_checks=['reachable'])
+    assert not tick(mon, 0.0, mode='APPROACH', ref_kw=blind, g_tcp=g_jump)['abort']
+    with pytest.raises(ValueError):
+        ReadinessMonitor(blind_abort_checks=['position_eror'])
+
+
+def test_blind_commit_only_in_approach():
+    mon = ReadinessMonitor()
+    r = tick(mon, 0.0, mode='TRACK', ref_kw={'standoff': 0.0}, rocket_kw={'detection_rate': 0.2})
+    assert not r['committed'] and r['abort']
+
+
+# ----------------------------------------------------------------------------- per-axis position tolerance
+def shifted(e_grip):
+    """tcp pose displaced by e_grip expressed in the desired gripper frame (p_d - p_tcp = R_d e)."""
+    g = g_ref().copy()
+    g[:3, 3] -= g[:3, :3] @ np.asarray(e_grip, dtype=float)
+    return g
+
+
+def test_per_axis_position_tolerance():
+    mon = ReadinessMonitor(per_axis_position_error=True, position_error_max_approach=0.02,
+                           position_error_max_closing=0.03, position_error_max_along=0.04,
+                           approach_axis='z', closing_axis='y')
+    i = CHECK_NAMES.index('position_error')
+    # 2.5 cm along the closing axis (y): fails the 2 cm norm, passes the 3 cm closing tolerance
+    r = tick(mon, 0.0, mode='APPROACH', g_tcp=shifted([0.0, 0.025, 0.0]))
+    assert r['check_passed'][i] and r['position_error'] == pytest.approx(0.025)
+    assert r['position_error_ratio'] == pytest.approx(0.025 / 0.03)
+    assert not tick(ReadinessMonitor(), 0.0, mode='APPROACH', g_tcp=shifted([0.0, 0.025, 0.0]))['check_passed'][i]
+    # 3.5 cm along the rocket (x here): passes the 4 cm "along" tolerance
+    assert tick(mon, 0.01, mode='APPROACH', g_tcp=shifted([0.035, 0.0, 0.0]))['check_passed'][i]
+    # 2.5 cm along the approach axis (z): fails, 1.25 < 1.5 -> no abort; 3.5 cm -> abort
+    r = tick(mon, 0.02, mode='APPROACH', g_tcp=shifted([0.0, 0.0, 0.025]))
+    assert not r['check_passed'][i] and not r['abort']
+    assert tick(mon, 0.03, mode='APPROACH', g_tcp=shifted([0.0, 0.0, -0.035]))['abort']
+    # score: 1 - ratio / abort_factor
+    r = tick(mon, 0.04, rocket_kw={'measurement_age': 0.0, 'fit_residual': 0.0, 'velocity': np.zeros(3)},
+             g_tcp=shifted([0.0, 0.015, 0.0]))
+    assert r['score'] == pytest.approx(1.0 - 0.5 / 1.5)
+    # other axis names: approach x, closing -z -> along is y
+    mon = ReadinessMonitor(per_axis_position_error=True, position_error_max_approach=0.01,
+                           position_error_max_closing=0.02, position_error_max_along=0.05,
+                           approach_axis='x', closing_axis='-z')
+    r = tick(mon, 0.0, mode='APPROACH', g_tcp=shifted([0.0, 0.04, 0.019]))
+    assert r['check_passed'][i] and r['position_error_ratio'] == pytest.approx(0.95)
+    with pytest.raises(ValueError):
+        ReadinessMonitor(approach_axis='y', closing_axis='-y')

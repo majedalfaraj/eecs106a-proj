@@ -229,3 +229,111 @@ def test_expired_fallback_still_reports_the_blob():
     _, hit = render_cylinder(g, C_TRUE, A_TRUE)
     m = RocketDetectorCore().measure(mask_of(hit), np.zeros((H, W), np.uint16), K, g, 0.001, t=0.0)
     assert not m.detected and m.blob_area_px == hit.sum() and m.pixel_u > 0 and m.pixel_v > 0
+
+
+# ----------------------------------------------------------------------------- size-depth fallback
+from rocket_catcher.detector_core import size_depth  # noqa: E402
+from rocket_catcher.hsv_core import blob_stats  # noqa: E402
+
+A_SIDE = unit([0.0, 0.3, 1.0])    # leaning sideways (parallel to the image plane), like the hanging rocket
+L_SHORT = 0.08                    # short rocket so the close-up still fits in the image
+
+
+def close_pose(z_cam):
+    """Camera looking at C_TRUE from z_cam along its optical axis (rocket centered in the image)."""
+    g = camera_pose()
+    g[:3, 3] = C_TRUE - g[:3, :3][:, 2] * z_cam
+    return g
+
+
+def test_size_depth_matches_true_depth():
+    for z_cam in (0.6, 0.3, 0.15, 0.10):
+        g = close_pose(z_cam)
+        _, hit = render_cylinder(g, C_TRUE, A_SIDE, L=L_SHORT)
+        z, n = size_depth(mask_of(hit), blob_stats(mask_of(hit)), K, RADIUS, L_SHORT)
+        assert n >= 5 and z == pytest.approx(z_cam, rel=0.06), (z_cam, z)
+
+
+def test_size_depth_length_is_an_upper_bound_and_border_slices_are_ignored():
+    # a bar 20 px wide and 100 px long: width says Z = 600 * 0.03 / 20 = 0.9 m, a 0.15 m rocket of
+    # 100 px can be at most 600 * 0.15 / 100 + r = 0.915 m away; with rocket_length 0.05 the bound wins
+    m = np.zeros((H, W), np.uint8)
+    m[230:250, 270:370] = 255
+    z, _ = size_depth(m, blob_stats(m), K, RADIUS, 0.15)
+    assert z == pytest.approx(0.9, rel=0.06)
+    z, _ = size_depth(m, blob_stats(m), K, RADIUS, 0.05)
+    assert z == pytest.approx(600 * 0.05 / 100 + RADIUS, rel=0.02)
+    # bar cut by the left image border: only slices away from the border count
+    m = np.zeros((H, W), np.uint8)
+    m[230:250, 0:3] = 255
+    m[200:280, 0:2] = 255           # the border part looks wide
+    m[230:250, 3:100] = 255
+    z, n = size_depth(m, blob_stats(m), K, RADIUS, 0.0)
+    assert z == pytest.approx(0.9, rel=0.08)
+    # nothing usable
+    m = np.zeros((H, W), np.uint8)
+    m[0:480, 0:3] = 255
+    assert size_depth(m, blob_stats(m), K, RADIUS, 0.15, min_slices=5)[0] is None
+
+
+def test_size_fallback_follows_a_rocket_that_comes_closer():
+    """Last good depth at 0.4 m, then the ROCKET swings toward the (static) camera to 0.15 m: the stale-depth
+    fallback leaves the estimate 25 cm behind, the size fallback (allowed in TRACK) places it right."""
+    g = camera_pose()
+    R = g[:3, :3]
+    o = g[:3, 3]
+    c_far = o + R[:, 2] * 0.40
+    c_near = o + R[:, 2] * 0.15
+    for mode, expect_status, max_err in ((None, 'fallback', None), ('TRACK', 'size', 0.01)):
+        core = RocketDetectorCore()
+        core.set_mode(mode)
+        depth, hit = render_cylinder(g, c_far, A_SIDE, L=L_SHORT)
+        assert core.measure(mask_of(hit), to_uint16_mm(depth), K, g, 0.001, t=0.0).status == 'depth'
+        depth, hit = render_cylinder(g, c_near, A_SIDE, L=L_SHORT)
+        m = core.measure(mask_of(hit), to_uint16_mm(depth), K, g, 0.001, t=0.1)
+        assert m.detected and not m.depth_valid and m.status == expect_status
+        err = np.linalg.norm(m.position - c_near)
+        if max_err is None:
+            assert err > 0.2                     # the old behaviour: stuck at the stale depth
+        else:
+            assert err < max_err
+            assert m.depth_m == pytest.approx(0.15, abs=0.01)
+            assert angle_deg(m.axis, A_SIDE) < 5.0
+
+
+def test_size_fallback_needs_no_history_and_respects_modes_and_switch():
+    g = close_pose(0.15)
+    _, hit = render_cylinder(g, C_TRUE, A_SIDE, L=L_SHORT)
+    no_depth = np.zeros((H, W), np.uint16)
+    core = RocketDetectorCore()
+    core.set_mode('SEARCH')                         # no good depth ever: size still places it
+    m = core.measure(mask_of(hit), no_depth, K, g, 0.001, t=0.0)
+    assert m.detected and m.status == 'size' and np.linalg.norm(m.position - C_TRUE) < 0.01
+    core.set_mode('APPROACH')                       # fingers cover the rocket: not allowed, no history
+    assert core.measure(mask_of(hit), no_depth, K, g, 0.001, t=0.0).status == 'no_depth'
+    core = RocketDetectorCore(DetectorParams(size_depth_fallback=False))
+    core.set_mode('TRACK')
+    assert core.measure(mask_of(hit), no_depth, K, g, 0.001, t=0.0).status == 'no_depth'
+    # implausible size depth (min_z above it): stale-depth path
+    core = RocketDetectorCore(DetectorParams(size_depth_min_z=0.5))
+    core.set_mode('TRACK')
+    assert core.measure(mask_of(hit), no_depth, K, g, 0.001, t=0.0).status == 'no_depth'
+
+
+def test_process_merges_a_split_blob():
+    """process() uses blob_merge_*: a gray bar across the rendered rocket does not move the centroid."""
+    g = camera_pose()
+    depth, hit = render_cylinder(g, C_TRUE, A_TRUE)
+    bgr = np.full((H, W, 3), (60, 110, 60), np.uint8)
+    bgr[hit] = (20, 120, 240)
+    vs, us = np.nonzero(hit)
+    v_mid = int(np.median(vs))
+    bgr[v_mid - 6:v_mid + 6, :] = (128, 128, 128)           # the "finger" (8 px wider than it hides in depth)
+    depth[v_mid - 6:v_mid + 6, :] = 0.0
+    m, blob, _ = RocketDetectorCore().process(bgr, to_uint16_mm(depth), HSVProfile(), K, g, 0.001, t=0.0)
+    assert blob[vs.min() + 2, int(np.median(us[vs == vs.min() + 2]))] > 0     # top piece
+    assert blob[vs.max() - 2, int(np.median(us[vs == vs.max() - 2]))] > 0     # bottom piece
+    assert np.linalg.norm(m.position - C_TRUE) < 0.01
+    m, blob, _ = RocketDetectorCore(DetectorParams(blob_merge_fraction=0.0)).process(
+        bgr, to_uint16_mm(depth), HSVProfile(), K, g, 0.001, t=0.0)
+    assert np.linalg.norm(m.position - C_TRUE) > 0.02                         # one piece only

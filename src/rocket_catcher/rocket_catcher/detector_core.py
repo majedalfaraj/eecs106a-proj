@@ -35,6 +35,26 @@ little during the short blind phase, the camera's own motion is known exactly fr
 The axis then comes from the 2D principal axis lifted to 3D at Z_now (assumes the rocket is
 parallel to the image plane) if the blob is elongated enough, else the last good 3D axis.
 The fallback expires after fallback_max_age seconds without a good depth (detected = False).
+
+Size-depth fallback (size_depth_fallback, preferred when it works): the stale depth above is only
+right if the rocket did not move along the viewing ray. A swinging rocket that comes inside
+camera_min_depth DID move, so the estimate sits behind it, the reference pulls the camera even
+closer and the loop stays blind. The blob's apparent size gives a fresh depth instead (pinhole:
+an object of size s at depth Z is f s / Z pixels):
+    width  (across the 2D axis, median over 2 px slices along it; slices touching the image
+            border are left out because they are cut):    Z_w = f * 2 rocket_radius / width_px
+    length (extent along the 2D axis): occlusion (a finger, the image border) and foreshortening
+            only make the visible length SHORTER, so      Z <= Z_L = f * rocket_length / length_px + r
+            is a safe upper bound (+ r: the outline of the end caps is at the near surface, Z - r).
+    Z = min(Z_w, Z_L), f = sqrt(fx fy). The silhouette width belongs to the body axis, so no
+pushback is applied. The result is placed on the centroid ray like the stale-depth fallback
+(depth_valid = False, status 'size'). It needs at least size_depth_min_slices clean slices and a
+plausible Z (size_depth_min_z .. camera_max_depth); otherwise the stale-depth fallback is used.
+In the last cm of APPROACH and in CLAMP the fingers / gripper housing cover the rocket and the
+width means nothing (while the stale depth is fine: the rocket is not running away), so the size
+fallback is only used in size_depth_modes. The node passes the supervisor mode with set_mode();
+while no mode is known (no supervisor running, e.g. perception_only.launch.py) the plain
+stale-depth fallback is used.
 """
 import math
 from dataclasses import dataclass, field
@@ -59,6 +79,15 @@ class DetectorParams:
     pushback_scale: float = 1.0             # starting value, push back = pushback_scale * rocket_radius
     fallback_max_age: float = 2.0           # starting value, s, how long the last good depth may be reused
     fallback_min_elongation_2d: float = 2.0  # starting value, use the 2D axis in fallback only if this elongated
+    rocket_length: float = 0.15             # m (robot.yaml), upper bound for the size-depth fallback
+    # Fragment merge of hsv_core.largest_blob (the gripper finger splits the rocket blob near the grasp)
+    blob_merge_fraction: float = 0.1        # starting value, merge pieces >= this share of the largest (0 = off)
+    blob_merge_max_gap_px: float = 150.0    # starting value, px, only pieces this close to the largest (0 = any)
+    # Close-range fallback from the apparent size (see the module docstring)
+    size_depth_fallback: bool = True        # starting value, False = always reuse the last good depth
+    size_depth_min_slices: int = 5          # starting value, clean width slices needed
+    size_depth_min_z: float = 0.03          # starting value, m, smaller size depths are rejected
+    size_depth_modes: tuple = ('SEARCH', 'TRACK', 'RETREAT')  # starting value, supervisor modes that may use it
 
 
 @dataclass
@@ -77,7 +106,7 @@ class RocketMeasurementData:
     n_points: int = 0          # 3D points used after subsampling + outlier rejection
     depth_m: float = float('nan')   # camera-frame Z of the body centroid used
     axis_source: str = ''      # 'pca' | '2d' | 'last' | 'default'
-    status: str = 'none'       # 'none' (no blob) | 'depth' | 'fallback' | 'no_depth' (blob, but no usable depth)
+    status: str = 'none'       # 'none' (no blob) | 'depth' | 'size' | 'fallback' | 'no_depth' (blob, no usable depth)
 
 
 # ----------------------------------------------------------------------------- small math helpers
@@ -134,6 +163,38 @@ def lift_2d_axis(u, v, axis_uv, z, K, step_px=10.0):
     return d / max(np.linalg.norm(d), 1e-12)
 
 
+def size_depth(blob_mask, blob, K, rocket_radius, rocket_length, min_slices=5):
+    """Camera-frame depth of the rocket body from its apparent size (see the module docstring).
+
+    Width: pixels are projected on the 2D blob axis (s_al) and across it (s_cr), cut into 2 px
+    slices along the axis; each slice's width is its s_cr extent. Slices with a pixel on the image
+    border are dropped. Returns (Z or None, number of clean slices).
+    """
+    vs, us = np.nonzero(blob_mask)
+    if us.size < 3:
+        return None, 0
+    h, w = blob_mask.shape[:2]
+    a = np.asarray(blob.axis_uv, float)
+    du, dv = us - blob.u, vs - blob.v
+    s_al = du * a[0] + dv * a[1]
+    s_cr = -du * a[1] + dv * a[0]
+    edge = (us <= 1) | (vs <= 1) | (us >= w - 2) | (vs >= h - 2)
+    bins = np.floor(s_al / 2.0).astype(int)
+    order = np.argsort(bins, kind='stable')
+    b, sc, ed = bins[order], s_cr[order], edge[order]
+    cuts = np.flatnonzero(np.diff(b)) + 1
+    widths = [x.max() - x.min() + 1.0 for x, e in zip(np.split(sc, cuts), np.split(ed, cuts))
+              if x.size >= 3 and not e.any()]
+    if len(widths) < max(int(min_slices), 1):
+        return None, len(widths)
+    f = math.sqrt(float(K[0, 0]) * float(K[1, 1]))
+    z = f * 2.0 * float(rocket_radius) / max(float(np.median(widths)), 1.0)
+    length_px = float(s_al.max() - s_al.min() + 1.0)
+    if rocket_length > 0.0:
+        z = min(z, f * float(rocket_length) / max(length_px, 1.0) + float(rocket_radius))
+    return z, len(widths)
+
+
 # ----------------------------------------------------------------------------- stateful core
 
 class RocketDetectorCore:
@@ -142,7 +203,12 @@ class RocketDetectorCore:
 
     def __init__(self, params=None):
         self.params = params if params is not None else DetectorParams()
+        self.mode = None            # supervisor mode (CatcherMode.state), None = unknown
         self.reset()
+
+    def set_mode(self, mode):
+        """Latest supervisor mode (gates the size-depth fallback, see size_depth_modes)."""
+        self.mode = None if mode is None else str(mode)
 
     def reset(self):
         self.last_position = None   # last good body centroid in base_link (m) -> fallback depth
@@ -152,8 +218,12 @@ class RocketDetectorCore:
 
     def process(self, bgr, depth, profile, K, g_base_cam, depth_scale, t):
         """Color segmentation (hsv_core) + 3D measurement. Returns (measurement, blob_mask, mask)."""
-        blob_mask, mask = find_rocket_blob(bgr, profile)
+        blob_mask, mask = self.find_blob(bgr, profile)
         return self.measure(blob_mask, depth, K, g_base_cam, depth_scale, t), blob_mask, mask
+
+    def find_blob(self, bgr, profile):
+        """hsv_core.find_rocket_blob with this detector's fragment-merge parameters."""
+        return find_rocket_blob(bgr, profile, self.params.blob_merge_fraction, self.params.blob_merge_max_gap_px)
 
     def measure(self, blob_mask, depth, K, g_base_cam, depth_scale, t):
         """One frame. depth: HxW uint16 (raw units) or float; Z_m = depth * depth_scale.
@@ -187,7 +257,7 @@ class RocketDetectorCore:
             us, vs, z = us[keep], vs[keep], z[keep]
 
         if z.size < max(p.min_depth_points, 3):
-            return self._fallback(out, blob, K, R, tr, t)
+            return self._fallback(out, blob, K, R, tr, t, blob_mask)
 
         # 3. deproject + PCA
         pts = deproject(us, vs, z, K)
@@ -206,20 +276,31 @@ class RocketDetectorCore:
         self.last_depth, self.last_axis, self.last_good_t = float(c_cam[2]), out.axis.copy(), float(t)
         return out
 
-    def _fallback(self, out, blob, K, R, tr, t):
-        """No usable depth: 2D centroid at the depth of the last good base_link position, as seen
-        from the current camera pose (depth_valid=False). pixel_u/v and blob_area_px stay filled
-        even when detected=False, so consumers can still tell a blob was seen."""
+    def _size_allowed(self):
+        p = self.params
+        return p.size_depth_fallback and self.mode is not None and self.mode in tuple(p.size_depth_modes)
+
+    def _fallback(self, out, blob, K, R, tr, t, blob_mask=None):
+        """No usable depth: 2D centroid placed at the size depth (if allowed and usable), else at the
+        depth of the last good base_link position as seen from the current camera pose
+        (depth_valid=False either way). pixel_u/v and blob_area_px stay filled even when
+        detected=False, so consumers can still tell a blob was seen."""
         p = self.params
         out.elongation = blob.elongation if math.isfinite(blob.elongation) else 0.0
-        if self.last_position is None or (t - self.last_good_t) > p.fallback_max_age:
-            out.status = 'no_depth'         # blob seen, but nothing to place it at
-            return out
-        # p_last in the CURRENT camera frame: g_cam_base p = R^T (p - t)
-        z = float((R.T @ (self.last_position - tr))[2])
-        if z <= 1e-3:                       # last position is behind the camera now: can't place it
-            out.status = 'no_depth'
-            return out
+        z, status = None, 'fallback'
+        if blob_mask is not None and self._size_allowed():
+            zs, _ = size_depth(blob_mask, blob, K, p.rocket_radius, p.rocket_length, p.size_depth_min_slices)
+            if zs is not None and p.size_depth_min_z <= zs <= p.camera_max_depth:
+                z, status = zs, 'size'
+        if z is None:
+            if self.last_position is None or (t - self.last_good_t) > p.fallback_max_age:
+                out.status = 'no_depth'         # blob seen, but nothing to place it at
+                return out
+            # p_last in the CURRENT camera frame: g_cam_base p = R^T (p - t)
+            z = float((R.T @ (self.last_position - tr))[2])
+            if z <= 1e-3:                       # last position is behind the camera now: can't place it
+                out.status = 'no_depth'
+                return out
         c_cam = deproject([blob.u], [blob.v], [z], K)[0]
         out.position = R @ c_cam + tr
         if blob.elongation >= p.fallback_min_elongation_2d:
@@ -230,5 +311,5 @@ class RocketDetectorCore:
         else:
             out.axis, out.axis_source = np.array([0.0, 0.0, 1.0]), 'default'
         out.detected, out.depth_valid = True, False
-        out.depth_m, out.status = float(z), 'fallback'
+        out.depth_m, out.status = float(z), status
         return out

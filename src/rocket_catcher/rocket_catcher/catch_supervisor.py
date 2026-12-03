@@ -212,6 +212,7 @@ class CatchSupervisor(Node):
         self.declare_parameter('safety_reset_grace', d.safety_reset_grace)          # starting value
         self.declare_parameter('gripper_retry_backoff', 0.2)                        # starting value
         self.declare_parameter('gripper_max_retries', 5)                            # starting value
+        self.declare_parameter('blind_standoff', d.blind_standoff)                  # starting value (robot.yaml)
 
         gp = lambda name: self.get_parameter(name).value  # noqa: E731
         params = SupervisorParams(
@@ -231,6 +232,7 @@ class CatchSupervisor(Node):
             stale_timeout=float(gp('stale_timeout')),
             fault_statuses=tuple(str(s) for s in gp('fault_statuses')),
             safety_reset_grace=float(gp('safety_reset_grace')),
+            blind_standoff=float(gp('blind_standoff')),
         )
         self.core = SupervisorCore(params)
         self.inputs = SupervisorInputs()

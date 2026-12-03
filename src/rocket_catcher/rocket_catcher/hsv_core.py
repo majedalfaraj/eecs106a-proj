@@ -9,8 +9,14 @@ Pipeline (same idea as Lab 5's tape filter, made more robust):
      hue in [h_min, 179] OR hue in [0, h_max].
   3. Morphology with an elliptical kernel: OPEN (erode then dilate) deletes speckle noise,
      CLOSE (dilate then erode) fills small holes (glare, the printed logo on the rocket).
-  4. Keep only the LARGEST connected blob, and only if its area >= min_area_px. A small
+  4. Keep the LARGEST connected blob, and only if its area >= min_area_px. A small
      distractor of the same color (someone's orange shirt far away) is ignored this way.
+     Optional fragment merge (merge_fraction > 0): something thin in front of the rocket (a gripper
+     finger close to the camera) cuts the rocket into two pieces of similar size, and "largest only"
+     then flips between the fin piece and the nose piece from frame to frame (5-9 cm jumps in 3D).
+     Every other component that is big enough (area >= max(min_area_px, merge_fraction * largest))
+     AND close to the largest one (pixel gap <= merge_max_gap_px) is merged into the blob, so both
+     pieces give one stable centroid. A distractor far away in the image is still ignored.
   5. 2D blob statistics: centroid = mean pixel, principal axis = largest eigenvector of the
      2x2 pixel covariance (2D PCA, i.e. the least-squares line fit through the blob).
 """
@@ -158,8 +164,15 @@ def make_mask(bgr, profile):
     return clean_mask(threshold_hsv(hsv, profile), profile.morph_kernel)
 
 
-def largest_blob(mask, min_area_px):
-    """0/255 mask of the largest 8-connected component with area >= min_area_px, or None."""
+def largest_blob(mask, min_area_px, merge_fraction=0.0, merge_max_gap_px=0.0):
+    """0/255 mask of the largest 8-connected component with area >= min_area_px, or None.
+
+    merge_fraction > 0 also merges the fragments of a split rocket (see the module docstring):
+    every other component with area >= max(min_area_px, merge_fraction * largest area) whose
+    closest pixel is at most merge_max_gap_px from the largest component joins the blob.
+    merge_max_gap_px <= 0 means no gap limit. The gap is read from a distance transform of the
+    largest component (distance of every pixel to its nearest largest-component pixel).
+    """
     n, labels, stats, _ = cv2.connectedComponentsWithStats((mask > 0).astype(np.uint8), connectivity=8)
     if n <= 1:            # label 0 is the background
         return None
@@ -167,13 +180,27 @@ def largest_blob(mask, min_area_px):
     best = int(np.argmax(areas))
     if areas[best] < max(1, int(min_area_px)):
         return None
-    return np.where(labels == best + 1, 255, 0).astype(np.uint8)
+    blob = labels == best + 1
+    if merge_fraction > 0.0 and n > 2:
+        min_piece = max(max(1, int(min_area_px)), float(merge_fraction) * float(areas[best]))
+        cands = [i for i in range(len(areas)) if i != best and areas[i] >= min_piece]
+        if cands:
+            gap = None
+            if merge_max_gap_px > 0.0:
+                # distance (px) from every pixel to the nearest pixel of the largest component
+                gap = cv2.distanceTransform(np.where(blob, 0, 255).astype(np.uint8), cv2.DIST_L2, 3)
+            for i in cands:
+                piece = labels == i + 1
+                if gap is None or float(gap[piece].min()) <= merge_max_gap_px:
+                    blob = blob | piece
+    return np.where(blob, 255, 0).astype(np.uint8)
 
 
-def find_rocket_blob(bgr, profile):
-    """Full 2D pipeline. Returns (blob_mask or None, cleaned_mask)."""
+def find_rocket_blob(bgr, profile, merge_fraction=0.0, merge_max_gap_px=0.0):
+    """Full 2D pipeline. Returns (blob_mask or None, cleaned_mask).
+    merge_fraction / merge_max_gap_px: fragment merge of largest_blob (0 = largest component only)."""
     mask = make_mask(bgr, profile)
-    return largest_blob(mask, profile.min_area_px), mask
+    return largest_blob(mask, profile.min_area_px, merge_fraction, merge_max_gap_px), mask
 
 
 # ----------------------------------------------------------------------------- blob statistics
