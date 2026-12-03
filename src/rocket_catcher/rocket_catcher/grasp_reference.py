@@ -1,196 +1,407 @@
-"""grasp_reference node (module 4): rocket state + supervisor mode -> GripperReference at 100 Hz.
+"""Grasp reference (pure Python + numpy, no ROS): rocket state + FSM mode -> desired grasp_tcp pose
+and feedforward spatial twist for the lab 7 workspace controller.
 
-Thin ROS wrapper around grasp_reference_core.GraspReference (all math lives there).
-  subscribes  topics.ROCKET_STATE (RocketState), topics.MODE (CatcherMode, MODE_QOS)
-  TF          base_link <- grasp_tcp, captured once at startup as the SEARCH pose
-              (free-drive the arm to a good viewing pose before starting this node),
-              unless search_xyz / search_quat are given.
-  publishes   topics.REFERENCE (GripperReference), TF base_link -> grasp_target (for RViz)
+Source: port of v3 rocket_catcher/grasp_reference_core.py. Changes for v4: RETREAT goes back to the
+start (search) pose recorded at startup instead of backing off along the approach direction; INIT and
+SAFE_STOP are replaced by STOP; the search pose is NOT clamped to the workspace box (it is where the
+operator free-drove the arm, and clamping it would move the arm at startup); the default gripper roll
+puts the wrist camera above the jaws (see closing_axis below).
+
+Everything is in base_link. Twists are [v; w] (linear first) with the lab 7 spatial convention
+v_s = pdot - w x p, so V_ff can be added to the lab's workspace controller output directly.
+
+Geometry:
+  grasp point    p_g = p_r + grasp_offset * a          a = rocket axis (unit, tail -> nose, up)
+  approach dir   h   = horizontal part of p_g           (base_link origin is the robot base)
+                 n   = normalize(h - (h . a) a)          (horizontal "away from the robot", perpendicular to a)
+  rotation       R_d e(approach_axis) = n,  R_d e(closing_axis) = n x a,  remaining axis = +-a (det = +1)
+  position       p_d = p_g - d(t) n                      (d = standoff, set by the mode)
+
+Camera and roll (ASSUMPTION, check on the arm): the lab camera transform puts the camera 0.13 m along
+wrist_3_link +y, looking along +z. With approach_axis 'z' and closing_axis '-x' the remaining column is
+R_d e_y = +a, i.e. the camera sits ABOVE the jaws along the rocket and keeps the upper part of the rocket
+in view down to the camera's minimum depth. If the jaws actually close along wrist y, the camera ends up
+beside the rocket (13 cm off the jaw axis at ~43 deg from the optical axis): set closing_axis to 'y' and
+expect the last ~20 cm of the approach to be blind (raise blind_standoff and the standoff).
+
+Feedforward (point velocity of p_d):  pdot_d = v_g - ddot n,   v_g = v_r + w x (grasp_offset a);
+the -d ndot term is dropped (n only turns when the rocket moves around the base, and the PID absorbs it).
+V_ff = [pdot_d - w x p_d; w],  w = use_omega_ff * (rocket tilt rate); lab 7 used w = 0.
+
+Pose blend (no reference jumps): when the mode changes or the reference becomes active again and the new
+target is more than blend_min_jump / blend_min_angle away, blend from the old pose g0 to the moving target
+g_T over blend_time with s = min_jerk(t / blend_time):
+  p = p0 + s (p_T - p0)        pdot = sdot (p_T - p0) + s pdot_T
+  R = R0 exp(s phi^)           w = sdot R0 phi + s w_T,   phi = log(R0^T R_T)
+
+BRAKE: v_ref(t) = v0 max(0, 1 - t / T_b), T_b = |v0| / brake_decel (constant deceleration, so the peak
+force on the rocket and the line is rocket_mass * brake_decel); orientation held.
 """
 import numpy as np
-import rclpy
-from geometry_msgs.msg import TransformStamped
-from rcl_interfaces.msg import ParameterDescriptor
-from rclpy.node import Node
-from tf2_ros import Buffer, TransformBroadcaster, TransformListener
 
-from catcher_interfaces.msg import CatcherMode, GripperReference, RocketState
-from catcher_kinematics import quat_to_rot, rot_to_quat
-from rocket_catcher import topics
-from rocket_catcher.grasp_reference_core import GraspReference
-from rocket_catcher.ros_utils import (MODE_QOS, g_to_pose, lookup_g, np_to_twist, point_to_np,
-                                      vec3_to_np)
+from .kinematics import exp_so3, log_so3, min_jerk, min_jerk_rate, rotation_error_angle, spatial_twist
+
+# Modes that follow the rocket (pose comes from the rocket state).
+FOLLOW_MODES = ('TRACK', 'APPROACH', 'CLAMP', 'VERIFY')
+# Modes that go to / hold the start (search) pose recorded at startup.
+SEARCH_MODES = ('SEARCH', 'RETREAT')
+
+_AXES = {'x': 0, 'y': 1, 'z': 2}
 
 
-class GraspReferenceNode(Node):
-    def __init__(self):
-        super().__init__('grasp_reference')
-
-        # Shared parameters (robot.yaml); defaults identical to robot.yaml.
-        self.declare_parameter('base_frame', topics.BASE_FRAME)
-        self.declare_parameter('tcp_frame', topics.TCP_FRAME)
-        self.declare_parameter('approach_axis', 'z')
-        self.declare_parameter('closing_axis', 'y')
-        self.declare_parameter('grasp_offset', -0.03)
-        self.declare_parameter('rocket_mass', 0.010)
-        self.declare_parameter('workspace_min', [-0.70, -0.70, 0.10])
-        self.declare_parameter('workspace_max', [0.90, 0.70, 0.90])
-        self.declare_parameter('workspace_min_radius', 0.25)
-
-        # This node's parameters (config/grasp_reference.yaml).
-        self.declare_parameter('rate_hz', 100.0)
-        self.declare_parameter('standoff_d0', 0.10)          # starting value (m) tracking standoff
-        self.declare_parameter('approach_time', 1.0)         # starting value (s) d0 -> 0 min-jerk
-        self.declare_parameter('retreat_time', 0.8)          # starting value (s) 0 -> d0 min-jerk
-        self.declare_parameter('n_filter_tau', 0.2)          # starting value (s) approach-direction low-pass
-        self.declare_parameter('use_omega_ff', 0.0)          # starting value (Lab 7 used w = 0); try 1.0 later
-        self.declare_parameter('brake_decel', 0.5)           # starting value (m/s^2)
-        self.declare_parameter('min_horizontal_dist', 0.05)  # starting value (m) below: n degenerate
-        self.declare_parameter('min_axis_z', 0.3)            # starting value: |a_z| below this = rocket ~horizontal
-        self.declare_parameter('blend_time', 0.5)            # starting value (s) min-jerk blend after a pose jump
-        self.declare_parameter('blend_min_jump', 0.01)       # starting value (m) smaller jumps are not blended
-        self.declare_parameter('blend_min_angle', 0.05)      # starting value (rad) same, for orientation
-        self.declare_parameter('state_timeout', 0.2)         # starting value (s) older rocket state = invalid
-        self.declare_parameter('target_frame', 'grasp_target')
-        # Optional search pose override; empty list = use the pose captured from TF at startup.
-        # dynamic_typing lets a yaml / command line list of doubles replace the empty default.
-        any_type = ParameterDescriptor(dynamic_typing=True)
-        self.declare_parameter('search_xyz', [], any_type)
-        self.declare_parameter('search_quat', [], any_type)   # [x, y, z, w]
-
-        gp = self.get_parameter
-        self.base_frame = gp('base_frame').value
-        self.tcp_frame = gp('tcp_frame').value
-        self.target_frame = gp('target_frame').value
-        self.state_timeout = float(gp('state_timeout').value)
-        self.core = GraspReference(
-            grasp_offset=gp('grasp_offset').value,
-            approach_axis=gp('approach_axis').value,
-            closing_axis=gp('closing_axis').value,
-            workspace_min=list(gp('workspace_min').value),
-            workspace_max=list(gp('workspace_max').value),
-            workspace_min_radius=gp('workspace_min_radius').value,
-            standoff_d0=gp('standoff_d0').value,
-            approach_time=gp('approach_time').value,
-            retreat_time=gp('retreat_time').value,
-            n_filter_tau=gp('n_filter_tau').value,
-            use_omega_ff=gp('use_omega_ff').value,
-            brake_decel=gp('brake_decel').value,
-            min_horizontal_dist=gp('min_horizontal_dist').value,
-            min_axis_z=gp('min_axis_z').value,
-            blend_time=gp('blend_time').value,
-            blend_min_jump=gp('blend_min_jump').value,
-            blend_min_angle=gp('blend_min_angle').value,
-        )
-        self.get_logger().info(
-            f'brake_decel {self.core.brake_decel:.2f} m/s^2 -> peak brake force on the rocket '
-            f'= rocket_mass * brake_decel = {gp("rocket_mass").value * self.core.brake_decel * 1000:.1f} mN')
-
-        # Search pose: params override, else TF capture in the timer.
-        xyz = list(gp('search_xyz').value or [])
-        quat = list(gp('search_quat').value or [])
-        self.search_from_params = len(xyz) == 3
-        if self.search_from_params:
-            g = np.eye(4)
-            g[:3, 3] = np.array(xyz, dtype=float)
-            if len(quat) == 4:
-                g[:3, :3] = quat_to_rot(*[float(q) for q in quat])
-            self.core.set_search_pose(g)
-            self.get_logger().info(f'search pose from params: xyz={xyz}, quat={quat or "identity"}')
-        elif xyz or quat:
-            self.get_logger().warn('search_xyz needs 3 values; ignoring the override, capturing from TF')
-
-        self.mode = 'INIT'           # until the supervisor says otherwise
-        self.rocket = None           # latest RocketState as a dict
-        self.rocket_rx_time = None   # receipt time (s) of that state
-
-        self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
-        self.tf_broadcaster = TransformBroadcaster(self)
-
-        self.create_subscription(RocketState, topics.ROCKET_STATE, self.on_rocket_state, 10)
-        self.create_subscription(CatcherMode, topics.MODE, self.on_mode, MODE_QOS)
-        self.pub = self.create_publisher(GripperReference, topics.REFERENCE, 10)
-        self.timer = self.create_timer(1.0 / float(gp('rate_hz').value), self.on_timer)
-        self._warned_no_search = False
-
-    def now_sec(self):
-        return self.get_clock().now().nanoseconds * 1e-9
-
-    def on_rocket_state(self, msg):
-        self.rocket = dict(
-            valid=bool(msg.valid),
-            position=point_to_np(msg.position),
-            velocity=vec3_to_np(msg.velocity),
-            axis=vec3_to_np(msg.axis),
-            angular_velocity=vec3_to_np(msg.angular_velocity),
-        )
-        self.rocket_rx_time = self.now_sec()
-
-    def on_mode(self, msg):
-        if msg.state != self.mode:
-            self.get_logger().info(f'mode {self.mode} -> {msg.state}')
-        self.mode = msg.state
-
-    def try_capture_search_pose(self):
-        if self.search_from_params or self.core.search_pose is not None:
-            return
-        g = lookup_g(self.tf_buffer, self.base_frame, self.tcp_frame)
-        if g is not None:
-            self.core.set_search_pose(g)
-            self.get_logger().info(f'search pose captured from TF: xyz={np.round(g[:3, 3], 3).tolist()}')
-        elif not self._warned_no_search:
-            self.get_logger().warn(f'waiting for TF {self.base_frame} <- {self.tcp_frame} to capture the search pose')
-            self._warned_no_search = True
-
-    def on_timer(self):
-        self.try_capture_search_pose()
-        now = self.now_sec()
-        rocket = self.rocket
-        if rocket is not None and (now - self.rocket_rx_time) > self.state_timeout:
-            rocket = None   # estimator stopped publishing: treat as invalid
-        # Current tcp pose: where a blend starts when no reference was active just before (e.g. after SAFE_STOP).
-        tcp_pose = lookup_g(self.tf_buffer, self.base_frame, self.tcp_frame)
-        out = self.core.update(now, self.mode, rocket, tcp_pose=tcp_pose)
-
-        stamp = self.get_clock().now().to_msg()
-        msg = GripperReference()
-        msg.header.stamp = stamp
-        msg.header.frame_id = self.base_frame
-        msg.mode = self.mode
-        msg.active = bool(out['active'])
-        msg.pose = g_to_pose(out['pose'])
-        msg.twist_ff = np_to_twist(out['twist'])
-        msg.standoff = float(out['standoff'])
-        msg.reachable = bool(out['reachable'])
-        self.pub.publish(msg)
-
-        if out['active']:
-            g = out['pose']
-            q = rot_to_quat(g[:3, :3])
-            tf = TransformStamped()
-            tf.header.stamp = stamp
-            tf.header.frame_id = self.base_frame
-            tf.child_frame_id = self.target_frame
-            tf.transform.translation.x = float(g[0, 3])
-            tf.transform.translation.y = float(g[1, 3])
-            tf.transform.translation.z = float(g[2, 3])
-            tf.transform.rotation.x, tf.transform.rotation.y = float(q[0]), float(q[1])
-            tf.transform.rotation.z, tf.transform.rotation.w = float(q[2]), float(q[3])
-            self.tf_broadcaster.sendTransform(tf)
+def parse_axis(name):
+    """'x', '-y', 'z', ... -> (index, sign). Raises ValueError for anything else."""
+    s = str(name).strip().lower()
+    sign = 1.0
+    if s.startswith('-'):
+        sign, s = -1.0, s[1:]
+    elif s.startswith('+'):
+        s = s[1:]
+    if s not in _AXES:
+        raise ValueError(f"axis must be one of x, y, z, -x, -y, -z (got {name!r})")
+    return _AXES[s], sign
 
 
-def main(args=None):
-    rclpy.init(args=args)
-    node = GraspReferenceNode()
-    try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        node.destroy_node()
-        rclpy.try_shutdown()
+def axis_vector(name):
+    """Unit vector e(name) in the gripper frame, e.g. axis_vector('-y') = [0, -1, 0]."""
+    i, s = parse_axis(name)
+    e = np.zeros(3)
+    e[i] = s
+    return e
 
 
-if __name__ == '__main__':
-    main()
+def build_grasp_rotation(a, n, approach_axis='z', closing_axis='-x'):
+    """Desired grasp_tcp orientation R_d from the rocket axis a and the approach direction n (unit, perpendicular).
+
+    Columns of R_d are where the gripper's x, y, z axes point in base_link:
+      R_d e(approach_axis) = n,  R_d e(closing_axis) = n x a,  remaining column = +a or -a (det = +1)."""
+    ia, sa = parse_axis(approach_axis)
+    ic, sc = parse_axis(closing_axis)
+    if ia == ic:
+        raise ValueError('approach_axis and closing_axis must be different axes')
+    a = np.asarray(a, dtype=float)
+    n = np.asarray(n, dtype=float)
+    k = 3 - ia - ic
+    R = np.zeros((3, 3))
+    R[:, ia] = sa * n
+    R[:, ic] = sc * np.cross(n, a)
+    R[:, k] = a
+    if np.linalg.det(R) < 0:
+        R[:, k] = -a
+    return R
+
+
+def standoff_profile(mode, t_in_mode, d_entry, d0, approach_time):
+    """Standoff d(t) and its rate for the current mode.
+
+    TRACK: d0.  APPROACH: d_entry -> 0 with min-jerk over approach_time.  CLAMP / VERIFY: 0.  Other: (d0, 0)."""
+    if mode == 'APPROACH':
+        s = t_in_mode / approach_time if approach_time > 0 else 1.0
+        return d_entry * (1.0 - min_jerk(s)), -d_entry * min_jerk_rate(s, approach_time)
+    if mode in ('CLAMP', 'VERIFY'):
+        return 0.0, 0.0
+    return d0, 0.0
+
+
+def perpendicular_unit(v, a, eps=1e-6):
+    """normalize(v - (v . a) a), or None if that is (nearly) zero."""
+    v = np.asarray(v, dtype=float)
+    u = v - np.dot(v, a) * a
+    norm = np.linalg.norm(u)
+    return u / norm if norm > eps else None
+
+
+def clamp_to_workspace(p, pdot, wmin, wmax, rmin):
+    """Clamp a point into the workspace box and outside the min radius around the base z-axis.
+
+    Returns (p_clamped, pdot_clamped, clamped). Velocity components that would push further out of the
+    allowed region are zeroed (the rest is kept, so the arm can slide along the boundary)."""
+    p = np.array(p, dtype=float)
+    pdot = np.array(pdot, dtype=float)
+    clamped = False
+    r = float(np.hypot(p[0], p[1]))
+    if r < rmin:
+        u = p[:2] / r if r > 1e-9 else np.array([1.0, 0.0])
+        p[:2] = u * rmin
+        clamped = True
+        inward = float(np.dot(pdot[:2], u))
+        if inward < 0.0:
+            pdot[:2] -= inward * u
+    for i in range(3):
+        if p[i] > wmax[i]:
+            p[i] = wmax[i]
+            clamped = True
+            pdot[i] = min(pdot[i], 0.0)
+        elif p[i] < wmin[i]:
+            p[i] = wmin[i]
+            clamped = True
+            pdot[i] = max(pdot[i], 0.0)
+    return p, pdot, clamped
+
+
+def in_workspace(p, wmin, wmax, rmin):
+    """True if clamp_to_workspace would leave p unchanged."""
+    return not clamp_to_workspace(p, np.zeros(3), wmin, wmax, rmin)[2]
+
+
+class GraspReference:
+    """(time, FSM mode, rocket state) -> grasp_tcp reference.
+
+    update() takes the rocket state as a dict with 'position', 'velocity', 'axis', 'angular_velocity',
+    'valid' (or None) and returns dict(pose=4x4 g_d, twist=6-vector V_ff, standoff=d, reachable=bool,
+    active=bool, blending=bool, n=approach direction or None)."""
+
+    def __init__(self, grasp_offset=-0.03, approach_axis='z', closing_axis='-x',
+                 workspace_min=(-0.60, 0.15, 0.00), workspace_max=(0.60, 0.85, 0.80),
+                 workspace_min_radius=0.25, standoff_d0=0.15, approach_time=1.0,
+                 n_filter_tau=0.2, use_omega_ff=0.0, brake_decel=0.5,
+                 min_horizontal_dist=0.05, min_axis_z=0.3,
+                 blend_time=0.8, blend_min_jump=0.01, blend_min_angle=0.05):
+        if parse_axis(approach_axis)[0] == parse_axis(closing_axis)[0]:
+            raise ValueError('approach_axis and closing_axis must be different axes')
+        self.grasp_offset = float(grasp_offset)
+        self.approach_axis = approach_axis
+        self.closing_axis = closing_axis
+        self.wmin = np.asarray(workspace_min, dtype=float)
+        self.wmax = np.asarray(workspace_max, dtype=float)
+        self.rmin = float(workspace_min_radius)
+        self.d0 = float(standoff_d0)
+        self.approach_time = float(approach_time)
+        self.n_filter_tau = float(n_filter_tau)
+        self.use_omega_ff = float(use_omega_ff)
+        self.brake_decel = float(brake_decel)
+        self.min_horizontal_dist = float(min_horizontal_dist)
+        self.min_axis_z = float(min_axis_z)
+        self.blend_time = float(blend_time)
+        self.blend_min_jump = float(blend_min_jump)
+        self.blend_min_angle = float(blend_min_angle)
+
+        self.search_pose = None      # 4x4 grasp_tcp pose recorded at startup
+        self.mode = None
+        self.t_entry = 0.0
+        self.d = self.d0
+        self.d_entry = self.d0
+        self.n = None
+        self._t_prev = None
+        self._last_pose = None
+        self._last_pdot = np.zeros(3)
+        self._last_reachable = True
+        self._brake = None
+        self._hold_pose = None
+        self._blend = None
+        self._prev_active = False
+        self._prev_holding = False
+        self._last_rocket = None     # last valid rocket state (for the blind end of APPROACH)
+
+    # ------------------------------------------------------------------ helpers
+    def set_search_pose(self, g):
+        self.search_pose = None if g is None else np.array(g, dtype=float)
+
+    def brake_time(self, v0):
+        speed = float(np.linalg.norm(v0))
+        return speed / self.brake_decel if self.brake_decel > 0 else 0.0
+
+    def raw_approach_direction(self, p_g, a):
+        """n from the geometry, or None when degenerate (rocket nearly horizontal, grasp point nearly
+        above the base, or the horizontal direction parallel to a)."""
+        if abs(a[2]) < self.min_axis_z:
+            return None
+        h = np.array([p_g[0], p_g[1], 0.0])
+        if np.linalg.norm(h) < self.min_horizontal_dist:
+            return None
+        return perpendicular_unit(h, a)
+
+    def _update_n(self, p_g, a, dt):
+        """Approach direction with the degenerate fallback and a first-order low-pass
+        (n <- n + alpha (n_raw - n), alpha = 1 - exp(-dt / tau), re-made perpendicular to a)."""
+        n_raw = self.raw_approach_direction(p_g, a)
+        if n_raw is None:
+            if self.n is not None:
+                n_raw = perpendicular_unit(self.n, a)
+            if n_raw is None:
+                for v in (np.array([p_g[0], p_g[1], 0.0]), np.array([1.0, 0, 0]), np.array([0, 1.0, 0])):
+                    n_raw = perpendicular_unit(v, a)
+                    if n_raw is not None:
+                        break
+        if self.n is None or dt is None or dt <= 0.0 or self.n_filter_tau <= 0.0:
+            n_new = n_raw
+        else:
+            alpha = 1.0 - np.exp(-dt / self.n_filter_tau)
+            n_new = perpendicular_unit(self.n + alpha * (n_raw - self.n), a)
+            if n_new is None:
+                n_new = n_raw
+        self.n = n_new
+        return n_new
+
+    def _output(self, pose, twist, active, reachable=True, pdot=None):
+        if active and pose is not None:
+            self._last_pose = pose.copy()
+            self._last_pdot = np.zeros(3) if pdot is None else np.array(pdot, dtype=float)
+            self._last_reachable = reachable
+        return dict(pose=(np.eye(4) if pose is None else pose.copy()), twist=np.asarray(twist, dtype=float),
+                    standoff=float(self.d), reachable=bool(reachable), active=bool(active and pose is not None),
+                    n=None if self.n is None else self.n.copy())
+
+    def _hold_last(self):
+        """Hold the last reference with zero feedforward (rocket state invalid while following)."""
+        self._last_pdot = np.zeros(3)
+        return dict(pose=(np.eye(4) if self._last_pose is None else self._last_pose.copy()),
+                    twist=np.zeros(6), standoff=float(self.d), reachable=self._last_reachable,
+                    active=self._last_pose is not None, n=None if self.n is None else self.n.copy(),
+                    holding=True)
+
+    def _enter(self, mode, t):
+        prev = self.mode
+        self.mode = mode
+        self.t_entry = t
+        self.d_entry = self.d
+        if mode in FOLLOW_MODES and prev not in FOLLOW_MODES:
+            self.n = None
+            self._last_rocket = None
+        if mode == 'BRAKE':
+            if self._last_pose is not None:
+                v0 = self._last_pdot.copy()
+                self._brake = (self._last_pose[:3, 3].copy(), self._last_pose[:3, :3].copy(), v0,
+                               self.brake_time(v0))
+            else:
+                self._brake = None
+        if mode == 'HOLD':
+            self._hold_pose = None if self._last_pose is None else self._last_pose.copy()
+
+    # ------------------------------------------------------------------ main entry
+    def update(self, t, mode, rocket, tcp_pose=None):
+        """One reference for time t (s), FSM mode string and rocket state dict (or None).
+
+        tcp_pose (optional 4x4 base_link <- grasp_tcp) is where a blend starts when there was no active
+        reference just before (startup, or after the arm was held with zero velocity)."""
+        mode_changed = mode != self.mode
+        prev_pose = None if self._last_pose is None else self._last_pose.copy()
+        out = self._target(t, mode, rocket)
+        holding = out.pop('holding', False)
+
+        if not out['active'] or holding:
+            self._blend = None
+        elif mode_changed or not self._prev_active or self._prev_holding:
+            g0 = prev_pose if self._prev_active else (tcp_pose if tcp_pose is not None else prev_pose)
+            self._blend = None
+            if g0 is not None and self.blend_time > 0 and self._is_jump(g0, out['pose']):
+                self._blend = (t, np.array(g0, dtype=float))
+        if self._blend is not None:
+            out = self._apply_blend(t, out)
+        out['blending'] = self._blend is not None
+        self._prev_active = out['active']
+        self._prev_holding = holding
+        return out
+
+    def _is_jump(self, g0, g1):
+        return (np.linalg.norm(g1[:3, 3] - g0[:3, 3]) > self.blend_min_jump
+                or rotation_error_angle(g1[:3, :3], g0[:3, :3]) > self.blend_min_angle)
+
+    def _apply_blend(self, t, out):
+        t0, g0 = self._blend
+        tau = t - t0
+        if tau >= self.blend_time:
+            self._blend = None
+            return out
+        s = min_jerk(tau / self.blend_time)
+        sdot = min_jerk_rate(tau / self.blend_time, self.blend_time)
+        p0, R0 = g0[:3, 3], g0[:3, :3]
+        pT, RT = out['pose'][:3, 3], out['pose'][:3, :3]
+        wT = out['twist'][3:]
+        pdotT = out['twist'][:3] + np.cross(wT, pT)
+        phi = log_so3(R0.T @ RT)
+        p = p0 + s * (pT - p0)
+        pdot = sdot * (pT - p0) + s * pdotT
+        w = sdot * (R0 @ phi) + s * wT
+        if self.mode in SEARCH_MODES:          # the search pose is never clamped (see module docstring)
+            p_c, pdot_c, clamped = p, pdot, False
+        else:
+            p_c, pdot_c, clamped = clamp_to_workspace(p, pdot, self.wmin, self.wmax, self.rmin)
+        pose = np.eye(4)
+        pose[:3, :3] = R0 @ exp_so3(s * phi)
+        pose[:3, 3] = p_c
+        self._last_pose = pose.copy()
+        self._last_pdot = pdot_c.copy()
+        out = dict(out, pose=pose, twist=spatial_twist(p_c, pdot_c, w),
+                   reachable=bool(out['reachable'] and not clamped))
+        self._last_reachable = out['reachable']
+        return out
+
+    def _target(self, t, mode, rocket):
+        if mode != self.mode:
+            self._enter(mode, t)
+        dt = None if self._t_prev is None else t - self._t_prev
+        self._t_prev = t
+        tau = t - self.t_entry
+
+        if mode in FOLLOW_MODES:
+            if rocket is None or not rocket.get('valid', True):
+                if mode == 'APPROACH' and self._last_rocket is not None:
+                    # Blind part of the approach (the camera is too close to see the rocket): finish the
+                    # standoff profile toward the last valid rocket state, without its velocity. Holding the
+                    # last reference here froze d(t) and APPROACH never ended. Whether going on blind is
+                    # allowed at all is decided by readiness (blind commit) and the FSM, not here.
+                    still = dict(self._last_rocket, velocity=np.zeros(3), angular_velocity=np.zeros(3), valid=True)
+                    return self._follow(mode, tau, still, dt)
+                return self._hold_last()
+            self._last_rocket = dict(rocket)
+            return self._follow(mode, tau, rocket, dt)
+        if mode == 'BRAKE':
+            self.d = 0.0
+            return self._brake_step(tau)
+        if mode == 'HOLD':
+            self.d = 0.0
+            return self._output(self._hold_pose, np.zeros(6), self._hold_pose is not None)
+        if mode in SEARCH_MODES:
+            self.d = self.d0
+            if self.search_pose is None:
+                return self._output(None, np.zeros(6), False)
+            return self._output(self.search_pose.copy(), np.zeros(6), True)
+        # STOP (or anything unknown): no reference, main sends zero velocity.
+        return dict(pose=(np.eye(4) if self._last_pose is None else self._last_pose.copy()),
+                    twist=np.zeros(6), standoff=float(self.d), reachable=self._last_reachable,
+                    active=False, n=None if self.n is None else self.n.copy())
+
+    def _follow(self, mode, tau, rocket, dt):
+        p_r = np.asarray(rocket['position'], dtype=float)
+        v_r = np.asarray(rocket.get('velocity', np.zeros(3)), dtype=float)
+        a = np.asarray(rocket.get('axis', (0.0, 0.0, 1.0)), dtype=float)
+        a = a / np.linalg.norm(a)
+        w = self.use_omega_ff * np.asarray(rocket.get('angular_velocity', np.zeros(3)), dtype=float)
+
+        r_ga = self.grasp_offset * a
+        p_g = p_r + r_ga
+        n = self._update_n(p_g, a, dt)
+        R_d = build_grasp_rotation(a, n, self.approach_axis, self.closing_axis)
+
+        d, ddot = standoff_profile(mode, tau, self.d_entry, self.d0, self.approach_time)
+        self.d = d
+        p_d = p_g - d * n
+        v_g = v_r + np.cross(w, r_ga)
+        pdot = v_g - ddot * n
+
+        p_c, pdot_c, clamped = clamp_to_workspace(p_d, pdot, self.wmin, self.wmax, self.rmin)
+        pose = np.eye(4)
+        pose[:3, :3] = R_d
+        pose[:3, 3] = p_c
+        return self._output(pose, spatial_twist(p_c, pdot_c, w), True, reachable=not clamped, pdot=pdot_c)
+
+    def _brake_step(self, tau):
+        """Gentle stop after the clamp (the rocket state is ignored: the rocket is in the jaws).
+        p(t) = p0 + v0 (t - t^2 / (2 T_b)) until T_b, then p0 + v0 T_b / 2."""
+        if self._brake is None:
+            return self._output(None, np.zeros(6), False)
+        p0, R0, v0, T_b = self._brake
+        if T_b <= 0.0:
+            p, v = p0.copy(), np.zeros(3)
+        elif tau < T_b:
+            p = p0 + v0 * (tau - tau * tau / (2.0 * T_b))
+            v = v0 * (1.0 - tau / T_b)
+        else:
+            p = p0 + v0 * (T_b / 2.0)
+            v = np.zeros(3)
+        p_c, v_c, clamped = clamp_to_workspace(p, v, self.wmin, self.wmax, self.rmin)
+        pose = np.eye(4)
+        pose[:3, :3] = R0
+        pose[:3, 3] = p_c
+        return self._output(pose, spatial_twist(p_c, v_c, np.zeros(3)), True, reachable=not clamped, pdot=v_c)

@@ -1,0 +1,9 @@
+# PLACEHOLDER red rocket profile: the hue range wraps through 0 (170..179 and 0..8). Never measured.
+# Re-tune: `ros2 run rocket_catcher hsv_tuner --ros-args -p color:=red`, press s, copy the file here.
+# Skin is also reddish (low hue, lower saturation): keep rocket_s_min high so the operator's hand is rejected.
+/**:
+  ros__parameters:
+    rocket_h_min: 170
+    rocket_h_max: 8
+    rocket_s_min: 140
+    rocket_v_min: 70
