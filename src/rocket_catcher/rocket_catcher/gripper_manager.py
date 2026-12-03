@@ -24,7 +24,7 @@ from tf2_ros import Buffer, TransformListener
 from catcher_interfaces.msg import CatcherMode, RocketMeasurement, RocketState
 from rocket_catcher import topics
 from rocket_catcher.gripper_core import (
-    GraspChecker, GripperStateMachine, SlipWatch, expected_centroid_tcp, to_tcp)
+    GraspChecker, GripperStateMachine, SlipWatch, held_axis_tcp, to_tcp)
 from rocket_catcher.ros_utils import MODE_QOS, lookup_g, point_to_np, vec3_to_np
 
 
@@ -38,6 +38,7 @@ class GripperManager(Node):
         self.declare_parameter('approach_axis', 'z')
         self.declare_parameter('closing_axis', 'y')
         self.declare_parameter('grasp_offset', -0.03)
+        self.declare_parameter('rocket_length', 0.15)
         # --- own params (gripper_manager.yaml) ---
         self.declare_parameter('initial_state', 'open')          # 'open' | 'closed' | 'unknown'
         self.declare_parameter('close_time', 0.6)                # starting value (s): measure!
@@ -46,7 +47,9 @@ class GripperManager(Node):
         self.declare_parameter('verify_window', 0.3)             # starting value (s)
         self.declare_parameter('hold_tol', 0.025)                # starting value (m)
         self.declare_parameter('hold_spread_tol', 0.01)          # starting value (m)
-        self.declare_parameter('pixel_tol', 40.0)                # starting value (px)
+        self.declare_parameter('pixel_tol', 40.0)                # starting value (px, off the projected jaw axis)
+        self.declare_parameter('jaw_max_tilt_deg', 20.0)         # starting value (deg)
+        self.declare_parameter('verify_pixel_spread_tol', 15.0)  # starting value (px)
         self.declare_parameter('min_hold_area_px', 1500.0)       # starting value (px)
         self.declare_parameter('min_samples', 3)                 # starting value
         self.declare_parameter('min_good_fraction', 0.8)         # starting value
@@ -54,7 +57,7 @@ class GripperManager(Node):
         self.declare_parameter('slip_tol', 0.05)                 # starting value (m)
         self.declare_parameter('slip_time', 0.2)                 # starting value (s)
         self.declare_parameter('lost_time', 0.5)                 # starting value (s)
-        self.declare_parameter('slip_pixel_tol', 60.0)           # starting value (px)
+        self.declare_parameter('slip_pixel_tol', 60.0)           # starting value (px, off the projected jaw axis)
         self.declare_parameter('slip_area_frac', 0.4)            # starting value
         self.declare_parameter('tick_rate', 50.0)                # Hz
         self.declare_parameter('state_pub_rate', 2.0)            # Hz
@@ -63,13 +66,16 @@ class GripperManager(Node):
         self.base_frame, self.tcp_frame, self.camera_frame = gp('base_frame'), gp('tcp_frame'), gp('camera_frame')
         self.approach_axis, self.closing_axis = gp('approach_axis'), gp('closing_axis')
         self.grasp_offset = float(gp('grasp_offset'))
-        expected_centroid_tcp(self.approach_axis, self.closing_axis, self.grasp_offset)  # validate axes early
+        held_axis_tcp(self.approach_axis, self.closing_axis)  # validate the axes early
         self.toggle_timeout = float(gp('toggle_timeout'))
 
         self.sm = GripperStateMachine(gp('initial_state'), gp('close_time'), gp('open_time'))
         self.checker = GraspChecker(gp('verify_window'), gp('hold_tol'), gp('hold_spread_tol'),
                                     gp('pixel_tol'), gp('min_hold_area_px'), gp('min_samples'),
-                                    gp('min_good_fraction'), gp('depth_valid_min_fraction'))
+                                    gp('min_good_fraction'), gp('depth_valid_min_fraction'),
+                                    max_tilt_deg=gp('jaw_max_tilt_deg'),
+                                    pixel_spread_tol=gp('verify_pixel_spread_tol'),
+                                    rocket_length=gp('rocket_length'))
         self.slip = SlipWatch(gp('slip_tol'), gp('slip_time'), gp('lost_time'),
                               gp('slip_pixel_tol'), gp('slip_area_frac'))
 
@@ -223,7 +229,8 @@ class GripperManager(Node):
             log(f'grasp check ({result.method}, {result.samples} samples): {result.result} '
                 f'error={result.error:.3f} spread={result.spread:.3f} {result.reason}')
             if result.result == 'holding':
-                self.slip.start(t, result.held_p_tcp, result.held_uv, result.held_area)
+                # the slip watch keeps checking against the same jaw region (+ the grasp-time blob area)
+                self.slip.start(t, result.held_p_tcp, result.held_uv, result.held_area, result.region)
 
         # 4) slip / yank watch while braking or holding
         active = self.mode in ('BRAKE', 'HOLD') and self.sm.state == 'holding'
@@ -241,11 +248,13 @@ class GripperManager(Node):
         g_base_tcp = lookup_g(self.tf_buffer, self.base_frame, self.tcp_frame)
         if g_base_tcp is None:
             return                                   # try again next tick
-        c_tcp = expected_centroid_tcp(self.approach_axis, self.closing_axis, self.grasp_offset, g_base_tcp[:3, :3])
+        # held rocket axis n in the tcp frame (nose up in base_link) and the planned centroid c = -grasp_offset n
+        n_tcp = held_axis_tcp(self.approach_axis, self.closing_axis, g_base_tcp[:3, :3])
+        c_tcp = -self.grasp_offset * n_tcp
         g_cam_tcp = lookup_g(self.tf_buffer, self.camera_frame, self.tcp_frame)
         if g_cam_tcp is None or self.K is None:
             self.get_logger().warn('no camera_info / camera TF: the 2D fallback check is unavailable')
-        self.checker.start(t, c_tcp, g_cam_tcp, self.K)
+        self.checker.start(t, c_tcp, g_cam_tcp, self.K, axis_tcp=n_tcp)
         self.get_logger().info('grasp check started')
 
 

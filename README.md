@@ -10,7 +10,7 @@ Implementation rules and conventions: [docs/CONTRACTS.md](docs/CONTRACTS.md)
 
 ## Status (v1, 2026-12-03)
 
-- Done and unit-tested: all nodes and the kinematics library (202 + 23 tests, no ROS needed). The node wrappers have not been run under real ROS yet.
+- Done and unit-tested: all nodes and the kinematics library (220 + 23 tests, no ROS needed). The node wrappers have not been run under real ROS yet.
 
 ## Packages
 

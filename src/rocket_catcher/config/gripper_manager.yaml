@@ -8,20 +8,25 @@ gripper_manager:
     open_time: 0.6                 # s, opening -> open. PLACEHOLDER: measure
     toggle_timeout: 2.0            # s, no answer from /toggle_gripper -> treat as failed, roll back
 
-    # Grasp check (mode VERIFY, jaws closed)
+    # Grasp check (mode VERIFY, jaws closed). Both checks test the rocket centroid against the "jaw region":
+    # a double cone around the held rocket axis (through the grasp point, perpendicular to approach and closing
+    # axes) - the body goes through the jaw gap, but the housing hides part of it, so the visible centroid
+    # slides ALONG the body. Allowed distance off the axis = tol + |distance along it| * tan(jaw_max_tilt_deg).
     verify_window: 0.3             # s of data collected before deciding holding / missed
-    hold_tol: 0.025                # m, mean |p_tcp - expected centroid| for 'holding'
+    hold_tol: 0.025                # m, 3D: mean centroid distance off the held axis (in the tcp frame)
     hold_spread_tol: 0.01          # m, RMS scatter of p_tcp in the window (a clamped rocket sits still)
-    pixel_tol: 40.0                # px, 2D fallback: blob centroid vs projected expected centroid
+    pixel_tol: 40.0                # px, 2D fallback: blob centroid distance off the projected held axis
+    jaw_max_tilt_deg: 20.0         # deg, how far a held rocket may pivot in the jaws (cone half-angle; also slip watch)
+    verify_pixel_spread_tol: 15.0  # px, 2D fallback: RMS scatter of the blob centroid in the window (held = still)
     min_hold_area_px: 1500.0       # px, 2D fallback: blob must be at least this big (close to the camera)
     min_samples: 3                 # fewest samples a check may decide on
     min_good_fraction: 0.8         # 2D fallback: share of detected frames that must pass
     depth_valid_min_fraction: 0.5  # below this share of depth_valid detections -> use the 2D check
 
     # Slip / yank watch (mode BRAKE or HOLD, state holding)
-    slip_tol: 0.05                 # m, 3D drift from the held position in the tcp frame (only while depth_valid)
-    slip_pixel_tol: 60.0           # px, blob centroid drift from where it was when holding began (no depth)
-    slip_area_frac: 0.4            # blob area below this fraction of its held value counts as slipping (no depth)
+    slip_tol: 0.05                 # m, 3D: centroid distance off the held axis (jaw region, only while depth_valid)
+    slip_pixel_tol: 60.0           # px, blob centroid distance off the projected held axis (jaw region, no depth)
+    slip_area_frac: 0.4            # blob area below this fraction of its area at grasp time counts as slipping
     slip_time: 0.2                 # s, any drift above must last this long (debounce)
     lost_time: 0.5                 # s, no rocket data at all this long -> slipped (fail safe)
 

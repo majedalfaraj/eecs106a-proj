@@ -7,8 +7,10 @@ of the jaws and times the motion:
 
     GripperStateMachine   open / opening / closing / closed (+ holding / missed / slipped),
                           decides when a toggle is needed and rolls back on a failed toggle.
+    JawRegion             where the centroid of a rocket that goes through the jaw gap can be
+                          (tcp frame and wrist-camera image), shared by the two checks below.
     GraspChecker          after the jaws close (supervisor mode VERIFY): is the rocket really
-                          between the fingers? 3D check in the grasp_tcp frame, 2D pixel
+                          between the fingers? 3D check in the grasp_tcp frame, 2D image-plane
                           fallback when the camera is too close for depth.
     SlipWatch             while braking / holding: did the rocket get pulled out (a "yank")?
 
@@ -167,15 +169,12 @@ def axis_vector(name):
     return v
 
 
-def expected_centroid_tcp(approach_axis, closing_axis, grasp_offset, R_base_tcp=None):
-    """Where the rocket centroid should be, in the grasp_tcp frame, when the rocket is held.
+def held_axis_tcp(approach_axis, closing_axis, R_base_tcp=None):
+    """Unit rocket axis n (tail -> nose) in the grasp_tcp frame while the rocket is held.
 
-    The fingertip center (tcp origin) sits on the grasp point. The rocket body is perpendicular
-    to both the approach direction and the jaw closing direction, so its axis in the tcp
-    frame is n = +-(approach x closing). The grasp point is p_grasp = c + grasp_offset * a
-    (a = unit axis tail -> nose), hence with p_grasp = 0:   c_tcp = -grasp_offset * a_tcp.
-    The sign of a is picked so the axis points UP in base_link (rocket hangs nose-up):
-    (R_base_tcp a_tcp)_z >= 0. Without R_base_tcp the +(approach x closing) sign is used.
+    The rocket body is perpendicular to both the approach direction and the jaw closing direction,
+    so n = +-(approach x closing). The sign is picked so the axis points UP in base_link (the rocket
+    hangs nose-up): (R_base_tcp n)_z >= 0. Without R_base_tcp the +(approach x closing) sign is used.
     """
     a = axis_vector(approach_axis)
     c = axis_vector(closing_axis)
@@ -184,7 +183,16 @@ def expected_centroid_tcp(approach_axis, closing_axis, grasp_offset, R_base_tcp=
     n = np.cross(a, c)
     if R_base_tcp is not None and (np.asarray(R_base_tcp) @ n)[2] < 0.0:
         n = -n
-    return -float(grasp_offset) * n
+    return n
+
+
+def expected_centroid_tcp(approach_axis, closing_axis, grasp_offset, R_base_tcp=None):
+    """Where the rocket centroid should be, in the grasp_tcp frame, when the rocket is held as planned.
+
+    The fingertip center (tcp origin) sits on the grasp point p_grasp = c + grasp_offset * n
+    (n = held_axis_tcp, tail -> nose, pointing up), hence with p_grasp = 0:   c_tcp = -grasp_offset * n.
+    """
+    return -float(grasp_offset) * held_axis_tcp(approach_axis, closing_axis, R_base_tcp)
 
 
 def to_tcp(g_base_tcp, p_base):
@@ -204,38 +212,137 @@ def project_point(K, p_cam):
     return uvw[:2] / uvw[2]
 
 
+# ----------------------------------------------------------------------------- jaw region
+class JawRegion:
+    """Where the rocket centroid can be while the rocket is between the jaws (geometry only: every
+    test takes its own tolerance, so the grasp check and the slip watch can share one region).
+
+    Why a region and not a point: a held rocket goes THROUGH the jaw gap, but
+      * it may be grasped anywhere along its body (the grasp point is not exactly where we aimed),
+      * it can pivot in the jaws (two pads hold a cylinder by friction only), and
+      * the gripper housing and the image border hide part of it, so the centroid of the VISIBLE
+        pixels slides along the body (with the tilted wrist camera that is 45-220 px in the image).
+    What does not change: the body still passes through the grasp point. So the centroid lies in a
+    double cone with its apex at the grasp point, its axis along n (held_axis_tcp), half-angle max_tilt,
+    cut at |s| <= rocket_length (the centroid and the grasp point are both on the body).
+
+    3D, in the tcp frame:   s = n . (p - apex)          (along the body)
+                            d = |(p - apex) - s n|      (perpendicular to it)
+        inside  <=>  |s| <= L + tol   and   d <= tol + min(|s|, L) tan(max_tilt)
+    Image: the same test after the pinhole projection [u v 1]^T ~ K (g_cam_tcp p): apex a0 = pi(apex),
+    ends a+ / a- = pi(apex +- L n), unit direction e = (a+ - a-) / |a+ - a-|, then
+        along = (uv - a0) . e,   perp = |(uv - a0) x e|,   same inequality in pixels.
+    A rocket that missed sits in front of / beside the jaws: far from the axis line, so outside.
+
+    Without an axis (axis_tcp=None) the region shrinks to a ball / disc of radius tol around center_tcp
+    (the old fixed-point check).
+    """
+
+    def __init__(self, center_tcp, axis_tcp=None, rocket_length=0.15, max_tilt_deg=20.0, g_cam_tcp=None, K=None):
+        self.center = np.asarray(center_tcp, dtype=float)
+        self.length = float(rocket_length)
+        self.tan_tilt = float(np.tan(np.radians(max_tilt_deg)))
+        if axis_tcp is None or np.linalg.norm(axis_tcp) < 1e-9:
+            self.n = None
+            self.apex = self.center.copy()
+        else:
+            self.n = np.asarray(axis_tcp, dtype=float) / np.linalg.norm(axis_tcp)
+            # the point of the axis line through center_tcp that is closest to the tcp origin = the grasp point
+            self.apex = self.center - (self.center @ self.n) * self.n
+        # image-plane version (needs the camera model)
+        self.a0 = self.e = None
+        self.along_lo = self.along_hi = 0.0
+        if g_cam_tcp is not None and K is not None:
+            g = np.asarray(g_cam_tcp, dtype=float)
+            K = np.asarray(K, dtype=float)
+            cam = lambda p: (g @ np.append(p, 1.0))[:3]   # noqa: E731  p_cam = g_cam_tcp p_tcp
+            self.a0 = project_point(K, cam(self.apex))
+            if self.a0 is not None and self.n is not None:
+                ends = [project_point(K, cam(self.apex + s * self.length * self.n)) for s in (1.0, -1.0)]
+                ends = [self.a0 if a is None else a for a in ends]   # an end behind the camera: stop at the apex
+                d = ends[0] - ends[1]
+                if np.linalg.norm(d) > 1e-6:
+                    self.e = d / np.linalg.norm(d)
+                    self.along_hi = float((ends[0] - self.a0) @ self.e)
+                    self.along_lo = float((ends[1] - self.a0) @ self.e)
+
+    @property
+    def has_image(self):
+        return self.a0 is not None
+
+    def coords_3d(self, p_tcp):
+        """(s, d): along / perpendicular distance (m) of a tcp-frame point from the held axis."""
+        r = np.asarray(p_tcp, dtype=float) - self.apex
+        if self.n is None:
+            return 0.0, float(np.linalg.norm(r))
+        s = float(r @ self.n)
+        return s, float(np.linalg.norm(r - s * self.n))
+
+    def inside_3d(self, p_tcp, tol):
+        """True if a centroid at p_tcp (tcp frame) can belong to a rocket between the jaws."""
+        s, d = self.coords_3d(p_tcp)
+        if abs(s) > self.length + tol:
+            return False
+        return d <= tol + min(abs(s), self.length) * self.tan_tilt
+
+    def coords_px(self, uv):
+        """(along, perp) in pixels of an image point from the projected held axis (needs has_image)."""
+        r = np.asarray(uv, dtype=float) - self.a0
+        if self.e is None:
+            return 0.0, float(np.linalg.norm(r))
+        along = float(r @ self.e)
+        return along, float(abs(r[0] * self.e[1] - r[1] * self.e[0]))
+
+    def inside_px(self, uv, tol):
+        """True if a blob centroid at uv (pixels) can belong to a rocket between the jaws."""
+        along, perp = self.coords_px(uv)
+        if along < self.along_lo - tol or along > self.along_hi + tol:
+            return False
+        reach = max(abs(self.along_lo), abs(self.along_hi))
+        return perp <= tol + min(abs(along), reach) * self.tan_tilt
+
+
 # ----------------------------------------------------------------------------- grasp check
 @dataclass
 class GraspResult:
     result: str                 # 'holding' or 'missed'
     method: str                 # '3d', '2d' or 'none'
-    error: float = float('nan')     # 3d: mean |p_tcp - c_tcp| (m); 2d: mean pixel error (px)
-    spread: float = float('nan')    # 3d: RMS scatter of p_tcp around its mean (m); 2d: share of good frames
+    error: float = float('nan')     # 3d: distance of the mean centroid from the held axis (m); 2d: mean px from it
+    spread: float = float('nan')    # 3d: RMS scatter of p_tcp around its mean (m); 2d: RMS scatter of the blob (px)
     samples: int = 0
     reason: str = ''
     held_p_tcp: np.ndarray = field(default=None)   # 3d: mean rocket centroid in tcp (slip reference)
     held_uv: np.ndarray = field(default=None)      # mean blob centroid [u, v] in the window (image slip reference)
     held_area: float = None                        # median blob area in the window (px)
+    good_fraction: float = float('nan')            # 2d: share of frames inside the jaw region with enough area
+    region: 'JawRegion' = None                     # the jaw region used (the slip watch reuses it)
 
 
 class GraspChecker:
     """Decides 'holding' vs 'missed' over a short window after the jaws close.
 
+    Both checks ask the same question: is the rocket centroid inside the JawRegion (see there), i.e. could
+    it belong to a rocket whose body passes through the jaw gap? And is it sitting still? (A clamped
+    rocket moves WITH the gripper, so it is fixed in the tcp frame and in the wrist-camera image.)
+
     3D check: every valid RocketState gives the centroid in the tcp frame p_i = g_base_tcp^-1 p_rocket.
-    If the rocket is clamped it moves WITH the gripper, so p_i sits still near the expected
-    centroid c_tcp:   holding  <=>  mean_i |p_i - c_tcp| < hold_tol  and  RMS spread < spread_tol.
+        holding  <=>  mean_i p_i inside the jaw region (tolerance hold_tol)  and  RMS spread < spread_tol
 
     2D fallback (depth is often gone this close: RocketState invalid, or most detections in the
-    window have depth_valid=false): project c_tcp into the image with the pinhole model
-    [u v 1]^T ~ K (g_cam_tcp c_tcp) and require the blob centroid within pixel_tol of it and
-    blob area >= min_hold_area_px in at least min_good_fraction of the detected frames.
+    window have depth_valid=false), with the blob centroid [u v] of each detected frame:
+        a frame is good  <=>  [u v] inside the projected jaw region (tolerance pixel_tol)
+                              and blob area >= min_hold_area_px
+        holding  <=>  >= min_good_fraction of the frames are good
+                      and the RMS scatter of [u v] around its mean <= pixel_spread_tol
+    The region (not the projected expected centroid) is what makes this work when the gripper housing
+    hides part of the held rocket: the visible centroid moves ALONG the body, not away from it.
 
     No rocket data at all in the window -> 'missed' (fail safe: the supervisor retries).
     """
 
     def __init__(self, verify_window=0.3, hold_tol=0.025, spread_tol=0.01, pixel_tol=40.0,
                  min_hold_area_px=1500.0, min_samples=3, min_good_fraction=0.8,
-                 depth_valid_min_fraction=0.5):
+                 depth_valid_min_fraction=0.5, max_tilt_deg=20.0, pixel_spread_tol=15.0, rocket_length=0.15):
         self.verify_window = float(verify_window)
         self.hold_tol = float(hold_tol)
         self.spread_tol = float(spread_tol)
@@ -244,21 +351,28 @@ class GraspChecker:
         self.min_samples = int(min_samples)
         self.min_good_fraction = float(min_good_fraction)
         self.depth_valid_min_fraction = float(depth_valid_min_fraction)
+        self.max_tilt_deg = float(max_tilt_deg)
+        self.pixel_spread_tol = float(pixel_spread_tol)
+        self.rocket_length = float(rocket_length)
         self.running = False
         self.t0 = None
         self.c_tcp = None
         self.g_cam_tcp = None
         self.K = None
+        self.region = None
         self._states = []          # p_tcp (3,) or None for an invalid RocketState
         self._meas = []            # (detected, depth_valid, u, v, area)
 
-    def start(self, t, c_tcp, g_cam_tcp=None, K=None):
-        """Begin a check window at time t. g_cam_tcp (4x4) and K (3x3) enable the 2D fallback."""
+    def start(self, t, c_tcp, g_cam_tcp=None, K=None, axis_tcp=None):
+        """Begin a check window at time t. c_tcp: expected centroid (expected_centroid_tcp); axis_tcp: held
+        rocket axis n (held_axis_tcp; None = old fixed-point check around c_tcp). g_cam_tcp (4x4) and
+        K (3x3) enable the 2D fallback."""
         self.running = True
         self.t0 = float(t)
         self.c_tcp = np.asarray(c_tcp, dtype=float)
         self.g_cam_tcp = None if g_cam_tcp is None else np.asarray(g_cam_tcp, dtype=float)
         self.K = None if K is None else np.asarray(K, dtype=float)
+        self.region = JawRegion(self.c_tcp, axis_tcp, self.rocket_length, self.max_tilt_deg, self.g_cam_tcp, self.K)
         self._states = []
         self._meas = []
 
@@ -286,7 +400,7 @@ class GraspChecker:
         valid = [p for p in self._states if p is not None]
         dets = [m for m in self._meas if m[0]]
         if not valid and not dets:
-            return GraspResult('missed', 'none', reason='no rocket data in the window')
+            return GraspResult('missed', 'none', reason='no rocket data in the window', region=self.region)
 
         depth_frac = np.mean([m[1] for m in dets]) if dets else 1.0
         state_ok = (len(valid) >= self.min_samples and len(valid) >= 0.5 * len(self._states))
@@ -297,60 +411,74 @@ class GraspChecker:
         if dets:   # where the blob sat while clamped: the reference for the image-plane slip watch
             res.held_uv = np.mean([[m[2], m[3]] for m in dets], axis=0)
             res.held_area = float(np.median([m[4] for m in dets]))
+        res.region = self.region
         return res
 
     def _check_3d(self, valid):
         P = np.array(valid)
-        dist = np.linalg.norm(P - self.c_tcp, axis=1)
         mean_p = P.mean(axis=0)
         spread = float(np.sqrt(np.mean(np.sum((P - mean_p) ** 2, axis=1))))
-        err = float(dist.mean())
-        ok = err < self.hold_tol and spread < self.spread_tol
-        reason = '' if ok else (f'mean error {err:.3f} m (tol {self.hold_tol})' if err >= self.hold_tol
+        s, err = self.region.coords_3d(mean_p)
+        inside = self.region.inside_3d(mean_p, self.hold_tol)
+        ok = inside and spread < self.spread_tol
+        reason = '' if ok else (f'centroid {err:.3f} m off the jaw axis / {s:+.3f} m along it '
+                                f'(tol {self.hold_tol}, tilt {self.max_tilt_deg:.0f} deg)' if not inside
                                 else f'spread {spread:.3f} m (tol {self.spread_tol})')
         return GraspResult('holding' if ok else 'missed', '3d', err, spread, len(valid), reason, mean_p)
 
     def _check_2d(self, dets):
-        if self.K is None or self.g_cam_tcp is None:
+        if not self.region.has_image:
             return GraspResult('missed', '2d', samples=len(dets),
                                reason='no depth and no camera model (camera_info / TF) for the 2D check')
         if len(dets) < self.min_samples:
             return GraspResult('missed', '2d', samples=len(dets), reason='too few detections in the window')
-        p_cam = (self.g_cam_tcp @ np.append(self.c_tcp, 1.0))[:3]
-        uv0 = project_point(self.K, p_cam)
-        if uv0 is None:
-            return GraspResult('missed', '2d', samples=len(dets), reason='expected point is behind the camera')
-        errs = np.array([np.hypot(m[2] - uv0[0], m[3] - uv0[1]) for m in dets])
+        uv = np.array([[m[2], m[3]] for m in dets])
         areas = np.array([m[4] for m in dets])
-        good = (errs <= self.pixel_tol) & (areas >= self.min_hold_area_px)
+        perp = np.array([self.region.coords_px(x)[1] for x in uv])
+        inside = np.array([self.region.inside_px(x, self.pixel_tol) for x in uv])
+        good = inside & (areas >= self.min_hold_area_px)
         frac = float(good.mean())
-        ok = frac >= self.min_good_fraction
-        reason = '' if ok else (f'only {frac:.0%} of frames within {self.pixel_tol:.0f} px '
-                                f'with area >= {self.min_hold_area_px:.0f} px')
-        return GraspResult('holding' if ok else 'missed', '2d', float(errs.mean()), frac, len(dets), reason)
+        spread = float(np.sqrt(np.mean(np.sum((uv - uv.mean(axis=0)) ** 2, axis=1))))
+        ok = frac >= self.min_good_fraction and spread <= self.pixel_spread_tol
+        if frac < self.min_good_fraction:
+            reason = (f'only {frac:.0%} of frames inside the jaw region (tol {self.pixel_tol:.0f} px, '
+                      f'tilt {self.max_tilt_deg:.0f} deg) with area >= {self.min_hold_area_px:.0f} px')
+        elif not ok:
+            reason = f'blob not still: RMS scatter {spread:.1f} px (tol {self.pixel_spread_tol:.0f})'
+        else:
+            reason = ''
+        return GraspResult('holding' if ok else 'missed', '2d', float(perp.mean()), spread, len(dets), reason,
+                           good_fraction=frac)
 
 
 # ----------------------------------------------------------------------------- slip watch
 class SlipWatch:
     """Detects the rocket being pulled out of the jaws while BRAKE / HOLD.
 
-    Two drift checks, both debounced by slip_time (the drift must last LONGER than slip_time;
+    Two position checks, both debounced by slip_time (the condition must last LONGER than slip_time;
     any in-tolerance sample resets that check's timer, so one noisy frame does not count):
 
       3D, only for samples taken while depth is valid:
-          |p_tcp - p_held| > slip_tol        (a clamped rocket sits still in the tcp frame)
+          the centroid p_tcp has left the jaw region (tolerance slip_tol)
       image plane, used when depth is NOT valid (normal in BRAKE / HOLD: the held rocket is
       closer to the wrist camera than its minimum depth, so 3D positions are only guesses):
-          |[u, v] - [u, v]_held| > pixel_tol   or   area < area_frac * area_held
-          (the camera is rigid on the wrist, so a held rocket's blob stays put; a yank moves it
-          or shrinks it as the rocket leaves the jaws)
+          the blob centroid has left the projected jaw region (tolerance pixel_tol)
+          or   area < area_frac * area_held  (the rocket leaves the near field of the camera)
+
+    The jaw region (see JawRegion, built by the grasp check) is where the centroid of a rocket that goes
+    through the jaw gap can be. It is used instead of "the blob must stay where it was at grasp time"
+    because a held rocket does not sit perfectly still in the image: it pivots in the jaws and parts
+    of it appear / disappear behind the housing, which moves the visible centroid ~100 px ALONG the
+    body while the rocket is still held. A rocket that really left ends up beside / in front of the jaws
+    (outside the region), far from the camera (small area), or out of view (lost).
+    Without a region (start(..., region=None)) both checks fall back to the drift from the grasp-time
+    reference: |p_tcp - p_held| > slip_tol, |[u v] - [u v]_held| > pixel_tol.
 
     plus: no rocket data at all for longer than lost_time -> slipped (a held rocket sits right in
     front of the wrist camera; if it vanished it was most likely yanked away -> fail safe).
 
-    References: p_held / uv_held / area_held come from the grasp check window; any that are
-    missing are taken from the first matching sample after start, so a biased depth guess does
-    not look like a slip.
+    References: area_held (and p_held / uv_held in the fallback) come from the grasp check window;
+    any that are missing are taken from the first matching sample after start.
     """
 
     def __init__(self, slip_tol=0.05, slip_time=0.2, lost_time=0.5, pixel_tol=60.0, area_frac=0.4):
@@ -362,18 +490,21 @@ class SlipWatch:
         self.p_held = None
         self.uv_held = None
         self.area_held = None
-        self.drift = 0.0          # m, last 3D drift
-        self.drift_px = 0.0       # px, last image drift
+        self.region = None
+        self.drift = 0.0          # m, last 3D distance (region: from the held axis; fallback: from p_held)
+        self.drift_px = 0.0       # px, last image distance (region: from the projected axis; fallback: from uv_held)
+        self.out_px = False       # last blob centroid outside the projected jaw region / pixel tolerance
         self.area_ratio = 1.0     # last area / area_held
         self.reason = ''
         self._t_over = None       # 3D drift above tolerance since
         self._t_over_px = None    # image drift above tolerance since
         self._t_seen = None
 
-    def start(self, t, p_held=None, uv_held=None, area_held=None):
+    def start(self, t, p_held=None, uv_held=None, area_held=None, region=None):
         self.p_held = None if p_held is None else np.asarray(p_held, dtype=float)
         self.uv_held = None if uv_held is None else np.asarray(uv_held, dtype=float)
         self.area_held = None if area_held is None or area_held <= 0.0 else float(area_held)
+        self.region = region
         self.resume(t)
 
     def resume(self, t):
@@ -391,30 +522,39 @@ class SlipWatch:
             self._t_over = None
             return
         p = np.asarray(p_tcp, dtype=float)
-        if self.p_held is None:
-            self.p_held = p.copy()
-        self.drift = float(np.linalg.norm(p - self.p_held))
-        if self.drift > self.slip_tol:
+        if self.region is not None:
+            self.drift = self.region.coords_3d(p)[1]
+            out = not self.region.inside_3d(p, self.slip_tol)
+        else:
+            if self.p_held is None:
+                self.p_held = p.copy()
+            self.drift = float(np.linalg.norm(p - self.p_held))
+            out = self.drift > self.slip_tol
+        if out:
             if self._t_over is None:
                 self._t_over = float(t)
         else:
             self._t_over = None
 
     def update_pixel(self, t, u, v, area, depth_valid=False):
-        """A blob in the color image (centroid pixel, area). Checked only when depth is NOT valid;
-        with valid depth the 3D check is in charge and this just counts as 'seen'."""
+        """A blob in the color image (centroid pixel, area). The area check always runs (it needs no depth);
+        the centroid check only when depth is NOT valid (with valid depth the 3D check is in charge)."""
         self._t_seen = float(t)
         uv = np.array([u, v], dtype=float)
         if self.uv_held is None:
             self.uv_held = uv
         if self.area_held is None and area > 0.0:
             self.area_held = float(area)
-        if depth_valid:
-            self._t_over_px = None
-            return
-        self.drift_px = float(np.linalg.norm(uv - self.uv_held))
         self.area_ratio = float(area) / self.area_held if self.area_held else 1.0
-        if self.drift_px > self.pixel_tol or self.area_ratio < self.area_frac:
+        self.out_px = False
+        if not depth_valid:
+            if self.region is not None and self.region.has_image:
+                self.drift_px = self.region.coords_px(uv)[1]
+                self.out_px = not self.region.inside_px(uv, self.pixel_tol)
+            else:
+                self.drift_px = float(np.linalg.norm(uv - self.uv_held))
+                self.out_px = self.drift_px > self.pixel_tol
+        if self.out_px or self.area_ratio < self.area_frac:
             if self._t_over_px is None:
                 self._t_over_px = float(t)
         else:
@@ -426,12 +566,16 @@ class SlipWatch:
 
     def check(self, t):
         """True if the rocket slipped (reason in self.reason)."""
+        where = 'off the jaw axis' if self.region is not None else 'from the held position'
         if self._t_over is not None and t - self._t_over > self.slip_time:
-            self.reason = f'drifted {self.drift:.3f} m (> {self.slip_tol}) for > {self.slip_time} s'
+            self.reason = f'drifted {self.drift:.3f} m {where} (tol {self.slip_tol}) for > {self.slip_time} s'
             return True
         if self._t_over_px is not None and t - self._t_over_px > self.slip_time:
-            self.reason = (f'blob moved {self.drift_px:.0f} px (tol {self.pixel_tol:.0f}) / area at '
-                           f'{self.area_ratio:.0%} of held (min {self.area_frac:.0%}) for > {self.slip_time} s')
+            what = (f'blob {self.drift_px:.0f} px {where}' + (' (outside)' if self.out_px else '')
+                    if self.region is not None and self.region.has_image
+                    else f'blob moved {self.drift_px:.0f} px')
+            self.reason = (f'{what} (tol {self.pixel_tol:.0f}) / area at {self.area_ratio:.0%} of held '
+                           f'(min {self.area_frac:.0%}) for > {self.slip_time} s')
             return True
         if self._t_seen is not None and t - self._t_seen > self.lost_time:
             self.reason = f'no rocket data for > {self.lost_time} s'
