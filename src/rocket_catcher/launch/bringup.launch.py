@@ -9,7 +9,9 @@
 #   * use_fake_rocket:=true replaces the camera AND the perception node with fake_rocket.py
 #     (for arm tests without a camera; without the camera rs_launch would exit and, through the
 #     shutdown handler, take everything down);
-#   * the lab 5 ik_planner node and lab 7 aruco include are not used here.
+#   * the lab 5 ik_planner node and lab 7 aruco include are not used here;
+#   * catcher_rviz:=true (default) opens RViz with config/catcher.rviz (robot, base_link + grasp_tcp,
+#     rocket markers, /rocket_pose, /catcher/goal) instead of MoveIt's RViz; catcher_rviz:=false = lab RViz.
 # main.py is NOT launched here: run it in its own terminal (`ros2 run rocket_catcher main ...`), like lab 7.
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, RegisterEventHandler, EmitEvent
@@ -17,7 +19,7 @@ from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from ament_index_python.packages import get_package_share_directory
 import os
@@ -33,6 +35,7 @@ def generate_launch_description():
     rocket_color = LaunchConfiguration("rocket_color")
     use_fake_rocket = LaunchConfiguration("use_fake_rocket")
     fake_pattern = LaunchConfiguration("fake_pattern")
+    catcher_rviz = LaunchConfiguration("catcher_rviz")
 
     declared_args = [
         DeclareLaunchArgument("ur_type", default_value="ur7e"),
@@ -44,6 +47,8 @@ def generate_launch_description():
         DeclareLaunchArgument("use_fake_rocket", default_value="false",
                               description="true: no camera / perception, fake_rocket publishes /rocket_pose"),
         DeclareLaunchArgument("fake_pattern", default_value="still", description="still | sway | circle"),
+        DeclareLaunchArgument("catcher_rviz", default_value="true",
+                              description="true: RViz with config/catcher.rviz; false: MoveIt's RViz (as in the labs)"),
     ]
 
     pkg_share = get_package_share_directory('rocket_catcher')
@@ -108,8 +113,19 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(moveit_launch_file),
         launch_arguments={
             "ur_type": ur_type,
-            "launch_rviz": launch_rviz
+            # MoveIt's own RViz only when ours is off
+            "launch_rviz": PythonExpression(["'false' if '", catcher_rviz, "' == 'true' else '", launch_rviz, "'"]),
         }.items(),
+    )
+
+    # RViz with the project's displays already added (config/catcher.rviz)
+    rviz_node = Node(
+        package='rviz2',
+        executable='rviz2',
+        name='catcher_rviz',
+        output='log',
+        arguments=['-d', os.path.join(pkg_share, 'config', 'catcher.rviz')],
+        condition=IfCondition(PythonExpression(["'", catcher_rviz, "' == 'true' and '", launch_rviz, "' == 'true'"])),
     )
 
     # Add workstation and tool collision geometry to the MoveIt planning scene.
@@ -141,6 +157,7 @@ def generate_launch_description():
         fake_rocket_node,
         static_tf_node,
         moveit_launch,
+        rviz_node,
         planning_scene_obstacles_node,
 
         # Global handler (keep at end)

@@ -39,6 +39,8 @@ Each file is tagged with its tier: **as-is** (lab file plus a header), **minimal
 | `rocket_catcher/fsm.py` | v3 `supervisor_core.py` + `gripper_core.py` | new |
 | `rocket_catcher/fake_rocket.py` | none | new |
 | `config/rockets/{orange,red}.yaml` | lab5 HSV parameter style | new (PLACEHOLDER values) |
+| `config/catcher.yaml`, `rocket_catcher/catcher_config.py` | none | new (defaults for `main`'s options, measured values) |
+| `config/catcher.rviz` | none | new (RViz layout loaded by bringup) |
 | `package.xml`, `setup.py`, `setup.cfg`, `resource/` | lab5 / lab7 package files | minimal |
 | `test/*.py` | lab7 `kin_func_skeleton` self-test values; v3 tests | new |
 
@@ -65,9 +67,12 @@ ros2 launch rocket_catcher bringup.launch.py rocket_color:=orange
 #   color_profile:=1920x1080x30   RealSense rgb_camera.color_profile (lab 5 value, the default).
 #                                 640x480x30 may make the colored cloud faster (untested)
 #   rocket_color:=red             loads config/rockets/red.yaml into process_pointcloud
-#   launch_rviz:=false
+#   launch_rviz:=false            no RViz at all
+#   catcher_rviz:=false           MoveIt's RViz from the labs instead of config/catcher.rviz
 #   use_fake_rocket:=true fake_pattern:=sway   no camera, no perception: fake_rocket publishes the rocket
 ```
+
+RViz opens with `config/catcher.rviz`: the robot, the `base_link` and `grasp_tcp` frames, the rocket markers, `/rocket_pose` and the `/catcher/goal` axes (blue axis points at the rocket). To change the layout, edit it in RViz and use File > Save Config As over `src/rocket_catcher/config/catcher.rviz`, then rebuild.
 
 As in the labs, if any launched process exits, everything shuts down.
 
@@ -91,7 +96,9 @@ ros2 run rocket_catcher main --color orange       # for real (lab 7 controller s
 
 Before starting `main`, free-drive the arm to a pose that faces the rocket from about 15 cm away. The jaws should be open, with the gripper's +y axis (the camera side) pointing up. `main` records this pose from the first `/joint_states` (as in lab 5). It searches from there and returns there after every try.
 
-Useful options (`--help` lists all):
+**Defaults live in `config/catcher.yaml`.** `main` reads it at startup, and anything typed on the command line overrides it (`main --Kp 3`). Edit the file to change a default, then `colcon build`. A misspelled name or a wrong type stops `main` with the list of valid names. `--config <file>` uses another file, `--config none` ignores it. `main` logs the file it used and every value in effect.
+
+Useful options (`--help` lists all; the defaults below are the ones in `config/catcher.yaml`):
 
 | Option | Default | Effect |
 |---|---|---|
@@ -102,7 +109,7 @@ Useful options (`--help` lists all):
 | `--approach_time` | `1.0` | Duration of the move-in (s) |
 | `--blind_standoff` | `0.08` | Standoff (m) below which the approach is committed (camera too close) |
 | `--closing_axis` / `--approach_axis` | `-x` / `z` | Gripper roll (see the camera geometry note) |
-| `--close_time` / `--open_time` | `0.6` | Jaw motion times (s) |
+| `--close_time` / `--open_time` | `0.5` (measured) | Jaw motion times (s) |
 | `--gripper_start` | `open` | Jaw state at startup (the service gives no feedback) |
 | `--unseen_result` | `holding` | Grasp-check result when the rocket is out of view after the clamp |
 | `--max_retries` | `5` | Misses in a row before waiting for `go` |
@@ -161,11 +168,11 @@ Ctrl-C also stops. Never stop `main` with Ctrl-Z or `kill -9`: `forward_velocity
 - Gripper: `/toggle_gripper` (`std_srvs/Trigger`).
 - Camera and scene: the RealSense launch with `pointcloud.enable`, color profile `1920x1080x30`, the cloud topic `/camera/camera/depth/color/points`, and the lab 5 obstacles.
 
+**Measured on the lab UR7e (2026-12-04, in `config/catcher.yaml`):** jaw closing axis `-x`, close and open time 0.5 s each (about 0.35 s of motion plus margin), rocket length 0.165 m.
+
 **PLACEHOLDERS to measure or tune on the arm:**
-- **Jaw closing axis** (`--closing_axis`, default `-x`). Film the gripper closing and check which `grasp_tcp` axis the fingers move along. See the next section.
-- **Jaw timing:** `--close_time` and `--open_time` (0.6 s each).
 - **Rocket colors:** the HSV ranges in `config/rockets/*.yaml` (use `hsv_tuner`).
-- **Rocket geometry:** length 0.15 m, radius 0.015 m (`pushback`), and `--grasp_offset` (default -0.03 m from the centroid).
+- **Rocket geometry:** radius 0.015 m (`pushback`) and `--grasp_offset` (default -0.03 m from the centroid).
 - **Workspace boxes:** the perception box (`min_x` ... `max_z` in `process_pointcloud`) and the arm box (`--workspace_min/max`).
 - **Approach geometry:** `--standoff 0.15`, `--blind_standoff 0.08`, the RealSense model and its minimum depth.
 - **Latency:** `--latency 0.08` s, from camera to command.

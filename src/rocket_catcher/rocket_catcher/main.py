@@ -53,6 +53,7 @@ logger = logging.getLogger(__name__)
 from .kinematics import UR7E_TWISTS, rot_to_quat, point_velocity, rotation_error_angle
 from .estimator import RocketEstimator, EstimatorParams
 from .grasp_reference import GraspReference, SEARCH_MODES, in_workspace
+from .catcher_config import apply_config
 from .readiness import ReadinessMonitor, tcp_point_velocity
 from .fsm import (CatcherFSM, FsmInputs, FsmParams, GripperModel, GraspCheck, SlipWatch, make_jaw_region,
                   parse_command, STOP, TRACK, APPROACH, VERIFY, BRAKE, HOLD, CMD_STOP)
@@ -595,7 +596,11 @@ def switch_controllers(controller_type):
 
 
 def make_parser():
-    parser = argparse.ArgumentParser(description='Rocket catcher (lab 7 workspace controller + FSM)')
+    parser = argparse.ArgumentParser(description='Rocket catcher (lab 7 workspace controller + FSM). Defaults '
+                                     'come from config/catcher.yaml; options typed here override it.')
+    parser.add_argument('--config', type=str, default=None,
+                        help="yaml of option defaults (default: the package's config/catcher.yaml; 'none' = "
+                             'only the defaults written below)')
     parser.add_argument('--color', type=str, default=None,
                         help='Push config/rockets/<color>.yaml (or ~/rocket_profiles/<color>.yaml) into process_pointcloud first')
     parser.add_argument('--dry_run', action='store_true',
@@ -649,10 +654,15 @@ def make_parser():
 
 def main(args=None):
     parser = make_parser()
-    parsed_args = parser.parse_args(rclpy.utilities.remove_ros_args(sys.argv)[1:])
+    argv = rclpy.utilities.remove_ros_args(sys.argv)[1:]
+    config_path = apply_config(parser, argv)        # config/catcher.yaml -> defaults; the command line still wins
+    parsed_args = parser.parse_args(argv)
 
     rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = RocketCatcher(parsed_args)
+    node.get_logger().info(f'Option defaults from {config_path or "main.py only (no config file found)"}; '
+                           f'command line overrides. In use: ' +
+                           ' '.join(f'{k}={v}' for k, v in sorted(vars(parsed_args).items())))
 
     try:
         if parsed_args.color:
