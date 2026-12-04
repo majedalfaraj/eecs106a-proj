@@ -498,3 +498,33 @@ def test_center_camera_puts_the_camera_axis_on_the_rocket_and_fades_out():
     b = gr.update(0.501, 'APPROACH', r)
     v_fd = (b['pose'][:3, 3] - a['pose'][:3, 3]) / 0.001
     assert np.allclose(a['twist'][:3], v_fd, atol=2e-3)
+
+
+def test_smoothing_has_no_lag_on_a_steady_motion():
+    gr = GraspReference(n_filter_tau=0.0, blend_time=0.0, target_tau=0.1)
+    v = np.array([0.2, 0.0, 0.0])
+    for k in range(300):
+        t = 0.01 * k
+        out = gr.update(t, 'TRACK', rocket([0.0 + v[0] * t, 0.55, 0.45], v=v))
+    raw = GraspReference(n_filter_tau=0.0, blend_time=0.0)
+    raw.update(0.0, 'TRACK', rocket([0.0 + v[0] * (t - 0.01), 0.55, 0.45], v=v))   # same n history not needed:
+    ref = raw.update(t, 'TRACK', rocket([v[0] * t, 0.55, 0.45], v=v))            # n_filter_tau = 0
+    assert np.allclose(out['pose'][:3, 3], ref['pose'][:3, 3], atol=1e-3)
+
+
+def test_blind_end_dead_reckons_along_the_rocket_velocity():
+    gr = GraspReference(n_filter_tau=0.0, blend_time=0.0, approach_time=1.0, blind_extrapolation=0.3)
+    v = np.array([0.2, 0.0, 0.0])
+    r = rocket([0.0, 0.55, 0.45], v=v)
+    gr.update(0.0, 'TRACK', r)
+    gr.update(0.01, 'APPROACH', r)
+    gr.update(0.6, 'APPROACH', r)
+    lost = rocket([9.0, 9.0, 9.0], valid=False)
+    mid = gr.update(0.7, 'APPROACH', lost)                   # 0.1 s after the last view: still heading along v
+    assert np.allclose(mid['twist'][:3] + mid['n'] * standoff_profile('APPROACH', 0.69, D0, D0, 1.0)[1], v)
+    out = gr.update(1.2, 'APPROACH', lost)                   # 0.6 s after the last view: capped at 0.3 s
+    p_g = r['position'] + v * 0.3 + gr.grasp_offset * r['axis']
+    assert np.isclose(out['standoff'], 0.0) and np.allclose(out['pose'][:3, 3], p_g)
+    assert np.allclose(out['twist'], 0.0)                    # past the cap: no feedforward
+    clamp = gr.update(1.3, 'CLAMP', lost)                    # CLAMP keeps heading too
+    assert np.allclose(clamp['pose'][:3, 3], p_g)

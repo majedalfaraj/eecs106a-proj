@@ -32,6 +32,7 @@ setup(
             'hsv_tuner = rocket_catcher.hsv_tuner:main',
             'planning_scene_obstacles = rocket_catcher.planning_scene_obstacles:main',
             'fake_rocket = rocket_catcher.fake_rocket:main',
+            'analyze_run = rocket_catcher.run_analysis:main',
         ],
     },
 )

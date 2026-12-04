@@ -72,6 +72,17 @@ class EstimatorParams:
     lost_timeout: float = 0.3           # s without accepted data -> valid = False
     reset_after: float = 1.0            # s without accepted data -> window cleared
     constant_velocity_modes: tuple = ('CLAMP',)
+    # Swing model (lab, 2026-12-04; see SwingModel). Off unless swing_model is True.
+    swing_model: bool = False
+    swing_window: float = 1.5           # s of history the swing is fitted on (~1 period of a 0.5 m line)
+    swing_min_points: int = 10          # accepted detections needed in the window
+    swing_min_span: float = 0.8         # s the window must cover
+    swing_length_min: float = 0.15      # m, shortest line considered (fastest swing)
+    swing_length_max: float = 2.0       # m, longest line considered (slowest swing)
+    swing_grid: int = 40                # candidate swing frequencies tried
+    swing_length: float = 0.0           # m, measured line length (pivot to rocket point); 0 = fit it
+    swing_max_residual: float = 0.02    # m RMS; a worse fit falls back to the polynomial
+    gravity: float = 9.81
 
 
 @dataclass
@@ -91,12 +102,91 @@ class RocketStateEstimate:
     n_points: int = 0
     fit_order: int = 0                  # 0 const position, 1 const velocity, 2 acceleration on >= 1 axis
     measured_position: np.ndarray = None
+    model: str = 'poly'                 # 'swing' when the swing model predicted x, y
 
     def as_dict(self):
         """The dict GraspReference.update / ReadinessMonitor.update take."""
         return dict(valid=self.valid, position=self.position, velocity=self.velocity, axis=self.axis,
                     angular_velocity=self.angular_velocity, measurement_age=self.measurement_age,
                     detection_rate=self.detection_rate, fit_residual=self.fit_residual, n_points=self.n_points)
+
+
+class SwingFit:
+    """Swing model (lab, 2026-12-04): the rocket hangs on a line from a rod tip that the operator moves by
+    hand, so it is a pendulum with a drifting pivot, not a free pendulum. Over the last swing_window s each
+    horizontal axis (x, y of base_link) is fitted as
+
+        x(tau) = c0 + c1 tau + A cos(w tau) + B sin(w tau),      tau = t - t_ref (t_ref = newest sample)
+
+    c0 + c1 tau is where the rocket would hang (under the pivot), drifting with the rod tip; the cos / sin
+    part is the swing, with w = sqrt(g / L) shared by x and y. For a fixed w the model is linear in
+    (c0, c1, A, B), so each candidate w (lines L in [swing_length_min, swing_length_max], or the measured L)
+    is a least-squares fit and the w with the smallest residual wins. Small-angle pendulum: course-free
+    physics, ASSUMPTION. z is left to the polynomial fit (it barely moves for small swings)."""
+
+    def __init__(self, t_ref, omega, coef, residual):
+        self.t_ref = float(t_ref)
+        self.omega = float(omega)
+        self.coef = np.asarray(coef, dtype=float)      # 4 x 2: rows c0, c1, A, B; columns x, y
+        self.residual = float(residual)
+
+    def predict(self, tau):
+        """Horizontal (x, y) position, velocity, acceleration tau s after t_ref."""
+        w = self.omega
+        c0, c1, A, B = self.coef
+        cs, sn = math.cos(w * tau), math.sin(w * tau)
+        p = c0 + c1 * tau + A * cs + B * sn
+        v = c1 - A * w * sn + B * w * cs
+        a = -w * w * (A * cs + B * sn)
+        return p, v, a
+
+
+def fit_swing(times, positions, params):
+    """SwingFit for samples (times, N x 3 positions), or None when there is too little data or the fit is
+    poor (residual RMS above swing_max_residual)."""
+    t = np.asarray(times, dtype=float)
+    P = np.asarray(positions, dtype=float)
+    if len(t) < params.swing_min_points or t[-1] - t[0] < params.swing_min_span:
+        return None
+    tau = t - t[-1]
+    Y = P[:, :2]
+    if params.swing_length > 0.0:
+        omegas = [math.sqrt(params.gravity / params.swing_length)]
+    else:
+        lengths = np.geomspace(params.swing_length_min, params.swing_length_max, params.swing_grid)
+        omegas = np.sqrt(params.gravity / lengths)
+    best = None
+    for w in omegas:
+        A = np.column_stack([np.ones_like(tau), tau, np.cos(w * tau), np.sin(w * tau)])
+        C, *_ = np.linalg.lstsq(A, Y, rcond=None)
+        R = Y - A @ C
+        res = float(np.sqrt((R * R).sum(axis=1).mean()))
+        if best is None or res < best[0]:
+            best = (res, w, C)
+    res, w, C = best
+    if res > params.swing_max_residual:
+        return None
+    return SwingFit(t[-1], w, C, res)
+
+
+def slowest_ahead(predict_fn, lead, horizon=1.2, step=0.02):
+    """Times h in [0, horizon] with predicted horizontal speeds; returns (speed at lead, time of the first
+    local minimum of the speed, or None). predict_fn(h) -> (position, velocity)."""
+    hs = np.arange(0.0, horizon + 1e-9, step)
+    speeds = np.array([float(np.linalg.norm(np.asarray(predict_fn(h)[1], dtype=float)[:2])) for h in hs])
+    v_lead = float(np.interp(lead, hs, speeds))
+    t_min = None
+    for k in range(1, len(hs) - 1):
+        if speeds[k] <= speeds[k - 1] and speeds[k] < speeds[k + 1]:
+            t_min = float(hs[k])
+            break
+    return v_lead, t_min
+
+
+def swing_timing_ok(v_lead, t_min, lead, slow_speed=0.12, window=0.12):
+    """Go now if the rocket is predicted to be slow when the jaws arrive (lead s from now): either its
+    horizontal speed then is under slow_speed, or the end of a swing (speed minimum) falls within window."""
+    return bool(v_lead <= slow_speed or (t_min is not None and abs(t_min - lead) <= window))
 
 
 @dataclass
@@ -136,6 +226,8 @@ class RocketEstimator:
         self._rejections = 0
         self._last_accepted_t = None
         self._fit_cache = None
+        self._swing_cache = None
+        self._history = []             # (t, p) of accepted samples for the swing model
         self.mode = None
 
     def set_mode(self, mode):
@@ -151,6 +243,8 @@ class RocketEstimator:
     def reset(self):
         """Forget the track (window + gate counter)."""
         self._window = []
+        self._history = []
+        self._swing_cache = None
         self._rejections = 0
         self._fit_cache = None
 
@@ -191,6 +285,10 @@ class RocketEstimator:
         n = np.linalg.norm(a)
         a = a / n if (np.isfinite(n) and n > 1e-9) else np.zeros(3)
         self._window.append(_Sample(t, p, a))
+        if self.p.swing_model:
+            self._history.append((t, p.copy()))
+            self._history = [h for h in self._history if h[0] >= t - self.p.swing_window - 1e-9]
+            self._swing_cache = None
         self._window = [s for s in self._window if s.t >= t - self.p.window_sec - 1e-9]
         self._rejections = 0
         self._last_accepted_t = t
@@ -301,6 +399,37 @@ class RocketEstimator:
         expected = self.p.detection_window / max(self.frame_period(), 1e-3)
         return float(np.clip(len(recent) / expected, 0.0, 1.0)) if expected > 0 else 0.0
 
+    def swing_fit(self):
+        """Cached SwingFit of the recent history, or None (model off, too little data, poor fit)."""
+        if not self.p.swing_model or not self._history:
+            return None
+        if self._swing_cache is None:
+            ts = [h[0] for h in self._history]
+            ps = [h[1] for h in self._history]
+            self._swing_cache = (fit_swing(ts, ps, self.p),)
+        return self._swing_cache[0]
+
+    def _predict(self, fit, h):
+        """Position, velocity, acceleration h s after the newest sample: polynomial fit, with x and y from the
+        swing model when it fits."""
+        p, v = fit.predict(h)
+        a = fit.a0.copy()
+        sw = self.swing_fit()
+        if sw is not None:
+            ps, vs, as_ = sw.predict(h + fit.t_ref - sw.t_ref)
+            p, v, a = p.copy(), v.copy(), a.copy()
+            p[:2], v[:2], a[:2] = ps, vs, as_
+        return p, v, a
+
+    def predict_ahead(self, t_now, dt_ahead):
+        """(position, velocity) predicted dt_ahead s after t_now (+ latency_tau), not capped by
+        max_extrapolation (for timing decisions only). None without data."""
+        if not self._window:
+            return None
+        fit = self._fit()
+        p, v, _ = self._predict(fit, float(t_now) - fit.t_ref + self.p.latency_tau + float(dt_ahead))
+        return p, v
+
     def state(self, t_now):
         """Latency-compensated estimate for t_now + latency_tau."""
         t_now = float(t_now)
@@ -318,8 +447,8 @@ class RocketEstimator:
 
         fit = self._fit()
         h = min(t_now - fit.t_ref + self.p.latency_tau, self.p.max_extrapolation)
-        out.position, out.velocity = fit.predict(h)
-        out.acceleration = fit.a0.copy()
+        out.position, out.velocity, out.acceleration = self._predict(fit, h)
+        out.model = 'swing' if self.swing_fit() is not None else 'poly' 
         out.fit_residual = fit.residual
         out.fit_order = fit.order
         out.prediction_horizon = fit.t_ref + h - t_now

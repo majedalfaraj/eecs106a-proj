@@ -52,8 +52,8 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 from .kinematics import UR7E_TWISTS, rot_to_quat, point_velocity, rotation_error_angle
-from .estimator import RocketEstimator, EstimatorParams
-from .grasp_reference import GraspReference, SEARCH_MODES, in_workspace
+from .estimator import RocketEstimator, EstimatorParams, slowest_ahead, swing_timing_ok
+from .grasp_reference import GraspReference, FOLLOW_MODES, SEARCH_MODES, in_workspace
 from .catcher_config import apply_config
 from .readiness import ReadinessMonitor, tcp_point_velocity
 from .fsm import (CatcherFSM, FsmInputs, FsmParams, GripperModel, GraspCheck, SlipWatch, make_jaw_region,
@@ -109,6 +109,7 @@ class RocketCatcher(Node):
         self.create_subscription(String, '/catcher/command', lambda m: self.commands.append(m.data), 10)
         self.state_pub = self.create_publisher(String, '/catcher/state', 10)
         self.goal_pub = self.create_publisher(PoseStamped, '/catcher/goal', 10)
+        self.tcp_pub = self.create_publisher(PoseStamped, '/catcher/tcp', 10)    # actual grasp_tcp (analyze_run)
 
         self.nominal_dt = 0.1 #we spin the node every 0.1 sec
 
@@ -126,13 +127,16 @@ class RocketCatcher(Node):
             grasp_offset = -0.03 if args.track_point == 'centroid' else -0.05
         self.grasp_offset = grasp_offset
         self.estimator = RocketEstimator(EstimatorParams(latency_tau=args.latency, lost_timeout=args.lost_timeout,
-                                                         gate_min=args.gate_min))
+                                                         gate_min=args.gate_min,
+                                                         max_extrapolation=args.max_extrapolation,
+                                                         swing_model=bool(args.swing_model),
+                                                         swing_length=args.swing_length))
         self.grasp_ref = GraspReference(
             grasp_offset=grasp_offset, approach_axis=args.approach_axis, closing_axis=args.closing_axis,
             workspace_min=args.workspace_min, workspace_max=args.workspace_max,
             standoff_d0=args.standoff, approach_time=args.approach_time,
             target_tau=args.target_tau, coast_time=args.lost_timeout,
-            center_camera=args.center_camera, camera_xy=CAMERA_XY)
+            center_camera=args.center_camera, camera_xy=CAMERA_XY, blind_extrapolation=args.max_extrapolation)
         self.readiness = ReadinessMonitor(blind_standoff=args.blind_standoff, rocket_speed_max=args.rocket_speed_max,
                                           measurement_age_max=args.age_max, detection_rate_min=args.detection_rate_min,
                                           position_error_max=args.position_error_max,
@@ -143,7 +147,9 @@ class RocketCatcher(Node):
         self.fsm = CatcherFSM(FsmParams(blind_standoff=args.blind_standoff, max_retries=args.max_retries,
                                         search_min_detection=args.search_detection_min,
                                         approach_timeout=2.0 * args.approach_time + 2.0,
-                                        close_standoff=args.close_standoff, retrack=args.retrack))
+                                        close_standoff=args.close_standoff, retrack=bool(args.retrack),
+                                        swing_timing=bool(args.swing_timing),
+                                        max_timing_wait=args.max_timing_wait))
         self.gripper = GripperModel(args.gripper_start, args.close_time, args.open_time)
         self.grasp_check = GraspCheck(unseen_result=args.unseen_result)
         self.slip_watch = SlipWatch()
@@ -461,6 +467,23 @@ class RocketCatcher(Node):
     def publish_state(self):
         self.state_pub.publish(String(data=self.fsm.state))
 
+    def _model_text(self):
+        sw = self.estimator.swing_fit()
+        if sw is None:
+            return 'poly'
+        return f'swing L={self.estimator.p.gravity / sw.omega ** 2:.2f}m res={sw.residual * 100:.1f}cm'
+
+    def publish_tcp(self, g_tcp):
+        """/catcher/tcp: where grasp_tcp actually is (for `analyze_run`, next to /catcher/goal)."""
+        msg = PoseStamped()
+        msg.header.frame_id = 'base_link'
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = (float(v) for v in g_tcp[:3, 3])
+        q = rot_to_quat(g_tcp[:3, :3])
+        msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z, msg.pose.orientation.w = (
+            float(v) for v in q)
+        self.tcp_pub.publish(msg)
+
     def publish_goal(self, g_tcp_goal):
         msg = PoseStamped()
         msg.header.frame_id = 'base_link'
@@ -528,7 +551,17 @@ class RocketCatcher(Node):
                        and self.grasp_ref.mode in SEARCH_MODES
                        and np.linalg.norm(ref['pose'][:3, 3] - g_tcp[:3, 3]) < HOME_POSITION_TOL
                        and rotation_error_angle(ref['pose'][:3, :3], g_tcp[:3, :3]) < HOME_ANGLE_TOL)
+            timing_ok, timing_note = True, ''
+            if self.fsm.state == TRACK and r['ready'] and self.args.swing_timing:
+                lead = self.args.catch_lead if self.args.catch_lead > 0 else self.args.approach_time + 0.1
+                pred = (lambda h, t=t: self.estimator.predict_ahead(t, h))
+                if pred(0.0) is not None:
+                    v_lead, t_min = slowest_ahead(pred, lead, horizon=lead + 0.5)
+                    timing_ok = swing_timing_ok(v_lead, t_min, lead, self.args.slow_speed)
+                    timing_note = (f'{v_lead:.2f} m/s predicted at the grab ({lead:.2f} s), slowest in '
+                                   f'{"-" if t_min is None else f"{t_min:.2f} s"}')
             inputs = FsmInputs(
+                timing_ok=timing_ok, timing_note=timing_note,
                 rocket_valid=rocket.valid, rocket_age=rocket.measurement_age, detection_rate=rocket.detection_rate,
                 ready=r['ready'], abort=r['abort'], standoff=(ref['standoff'] if ref is not None else float('nan')),
                 gripper=self.gripper.state, grasp_result=None if grasp is None else grasp.result,
@@ -545,7 +578,9 @@ class RocketCatcher(Node):
                         self.get_logger().warn(f'abort caused by {r.get("aborted_by")} | {vals} | '
                                                f'standoff {self.ref["standoff"]:.3f} pace {self.grasp_ref.pace:.2f}')
                     self.publish_state()
-                    eta = None                      # drop the integrator / derivative history (lab 7 phase 2)
+                    if not (src in FOLLOW_MODES and dst in FOLLOW_MODES):
+                        eta = None                  # drop the PID history (lab 7 phase 2), but keep it from
+                                                    # TRACK into APPROACH / CLAMP / VERIFY: same moving target
                     if dst == VERIFY and g_tcp is not None:
                         self.jaw_region = make_jaw_region(self.args.approach_axis, self.args.closing_axis,
                                                           self.grasp_offset, g_tcp[:3, :3], self.args.rocket_length)
@@ -587,6 +622,8 @@ class RocketCatcher(Node):
 
             if t - last_pub > 0.05:
                 self.publish_goal(self.ref['pose'])
+                if g_tcp is not None:
+                    self.publish_tcp(g_tcp)
                 last_pub = t
             if t - last_log > 1.0:
                 last_log = t
@@ -596,7 +633,7 @@ class RocketCatcher(Node):
                     f'{"ok" if rocket.valid else "--"} rate {rocket.detection_rate:.2f} age {min(rocket.measurement_age, 9.9):.2f}s '
                     f'| standoff {self.ref["standoff"]:.3f} | ready {r["ready"]} score {r["score"]:.2f} '
                     f'fail {r["failed"]} | |eta| {np.linalg.norm(eta):.3f} | max|qdot| {np.max(np.abs(self.last_joint_speeds)):.2f} '
-                    f'| gripper {self.gripper.state}')
+                    f'| gripper {self.gripper.state} | model {self._model_text()}')
 
         self.send_zero()
         self.get_logger().info(self.fsm.stats_text())
@@ -693,6 +730,21 @@ def make_parser():
     parser.add_argument('--lost_timeout', type=float, default=0.45,
                         help='s without a detection before the rocket counts as lost. Lab: detections arrive '
                              '0.10-0.15 s after the camera stamp, so 0.3 was too tight. ASSUMPTION')
+    parser.add_argument('--max_extrapolation', type=float, default=0.3,
+                        help='s, how far ahead of the newest detection the rocket may be predicted (also how long the '
+                             'jaws keep heading along the rocket velocity once it is out of view)')
+    parser.add_argument('--swing_model', type=int, default=0, choices=[0, 1],
+                        help='1: predict x, y with a pendulum whose pivot drifts (rod moved by hand); 0: polynomial')
+    parser.add_argument('--swing_length', type=float, default=0.0,
+                        help='m, line length from the rod tip to the rocket point; 0 = fit it from the motion')
+    parser.add_argument('--swing_timing', type=int, default=0, choices=[0, 1],
+                        help='1: start the approach so the jaws arrive when the rocket is slow (end of a swing)')
+    parser.add_argument('--catch_lead', type=float, default=0.0,
+                        help='s from the go to the grab, for swing timing; 0 = approach_time + 0.1')
+    parser.add_argument('--slow_speed', type=float, default=0.12,
+                        help='m/s, a predicted horizontal speed under this at the grab is a good moment')
+    parser.add_argument('--max_timing_wait', type=float, default=1.5,
+                        help='s ready without a good moment before going anyway')
     parser.add_argument('--gate_min', type=float, default=0.05,
                         help='m, a detection farther than this from the predicted rocket position is treated as an '
                              'outlier (3 in a row re-lock the track, and the state is invalid until 4 new points)')

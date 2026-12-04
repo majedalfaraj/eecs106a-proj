@@ -296,6 +296,9 @@ class FsmParams:
     brake_min_time: float = 0.2          # s in BRAKE before it may end
     retreat_timeout: float = 6.0         # s, RETREAT ends after this no matter what (new: it now drives home)
     max_retries: int = 5                 # misses in a row before SEARCH waits for 'go' (0 = never wait)
+    swing_timing: bool = False           # TRACK -> APPROACH only when the rocket is predicted to be slow (end of
+                                         # a swing) as the jaws arrive (FsmInputs.timing_ok, from main.py)
+    max_timing_wait: float = 1.5         # s ready without a good moment: go anyway (the rod moves erratically)
     retrack: bool = False                # after a miss, go back to TRACK as soon as the jaws are open (rocket
                                          # in view) instead of driving home to the start pose first
     close_standoff: float = 0.0          # m, APPROACH starts closing the jaws below this standoff (0 = only in
@@ -314,6 +317,8 @@ class FsmInputs:
     abort: bool = False
     standoff: float = float('nan')
     gripper: str = 'open'                 # GripperModel.state
+    timing_ok: bool = True                # swing timing says go now (see FsmParams.swing_timing)
+    timing_note: str = ''                 # why, for the log
     grasp_result: Optional[str] = None    # 'holding' / 'missed' once the VERIFY window ends
     slipped: bool = False
     brake_done: bool = False              # reference speed ~ 0 in BRAKE
@@ -338,6 +343,7 @@ class CatcherFSM:
         self.misses = 0
         self._release = False
         self._search_good_since = None
+        self._ready_since = None     # TRACK: first tick of the current ready streak (swing timing)
         self._started = False
         self._t = 0.0
         self._last_valid_t = None    # last step with a valid rocket state (see _lost)
@@ -402,8 +408,18 @@ class CatcherFSM:
         elif s == TRACK:
             if self._lost(self.p.lost_timeout):
                 return actions + self._go(SEARCH, 'rocket lost', None)
-            if i.ready and i.gripper == 'open':
-                return actions + self._go(APPROACH, 'readiness: ready', None)
+            if not (i.ready and i.gripper == 'open'):
+                self._ready_since = None
+            else:
+                if self._ready_since is None:
+                    self._ready_since = self._t
+                if not self.p.swing_timing:
+                    return actions + self._go(APPROACH, 'readiness: ready', None)
+                if i.timing_ok:
+                    return actions + self._go(APPROACH, f'readiness: ready, timed: {i.timing_note}', None)
+                if self._t - self._ready_since >= self.p.max_timing_wait:
+                    return actions + self._go(APPROACH, 'readiness: ready, no slow moment found: going anyway',
+                                              None)
         elif s == APPROACH:
             closing = self.p.close_standoff > 0.0 and i.gripper in ('closing', 'closed')
             if (self.p.close_standoff > 0.0 and i.gripper == 'open' and np.isfinite(i.standoff)
@@ -476,6 +492,7 @@ class CatcherFSM:
             self.misses += 1
         if target == RETREAT:
             self._release = (effect == RELEASE)
+        self._ready_since = None
         if target == APPROACH:
             self.approaches += 1
         if target == HOLD:

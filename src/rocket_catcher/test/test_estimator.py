@@ -242,3 +242,59 @@ def test_detection_rate_counts_misses():
         if k % 2 == 0:
             est.add_measurement(t, np.array([0.3, 0.5, 0.4]))
     assert 0.4 <= est.detection_rate(t) <= 0.6
+
+
+# ----------------------------------------------------------------------------- swing model (2026-12-04)
+import math as _m
+
+from rocket_catcher.estimator import fit_swing, slowest_ahead, swing_timing_ok
+
+
+def _swing_truth(t, L=0.5, drift=0.05):
+    w = _m.sqrt(9.81 / L)
+    return np.array([drift * t + 0.08 * _m.cos(w * t), 0.6 + 0.03 * _m.sin(w * t + 0.5), 0.35])
+
+
+def _run(est, T=5.0, rate=15.0, noise=0.004, seed=0):
+    rng = np.random.default_rng(seed)
+    t = 0.0
+    while t < T:
+        est.add_measurement(t, _swing_truth(t) + rng.normal(0.0, noise, 3))
+        t += 1.0 / rate
+    return t - 1.0 / rate
+
+
+def test_swing_model_finds_the_line_and_predicts_far_better_than_the_polynomial():
+    errs = {}
+    for swing in (False, True):
+        est = RocketEstimator(EstimatorParams(latency_tau=0.0, swing_model=swing, max_extrapolation=0.6))
+        t = _run(est)
+        p, _ = est.predict_ahead(t, 0.4)
+        errs[swing] = np.linalg.norm(p[:2] - _swing_truth(t + 0.4)[:2])
+    est_fit = est.swing_fit()
+    assert est_fit is not None and abs(9.81 / est_fit.omega ** 2 - 0.5) < 0.05
+    assert errs[True] < 0.03 and errs[True] < 0.3 * errs[False]
+    assert est.state(t).model == 'swing'
+
+
+def test_swing_model_needs_enough_history_and_a_good_fit():
+    p = EstimatorParams(swing_model=True)
+    assert fit_swing([0.0, 0.1], [[0, 0, 0], [0, 0, 0]], p) is None
+    rng = np.random.default_rng(3)
+    ts = np.arange(0.0, 1.5, 1 / 15)
+    junk = rng.normal(0.0, 0.2, (len(ts), 3))                # random jumps: no swing fits
+    assert fit_swing(ts, junk, p) is None
+    measured = EstimatorParams(swing_model=True, swing_length=0.5)
+    P = np.array([_swing_truth(t, drift=0.0) for t in ts])
+    assert abs(fit_swing(ts, P, measured).omega - _m.sqrt(9.81 / 0.5)) < 1e-9
+
+
+def test_slowest_ahead_and_timing_rule():
+    w = 4.0
+    pred = lambda h: (np.zeros(3), np.array([0.3 * _m.cos(w * h), 0.0, 0.0]))   # speed 0 at h = pi / 8
+    v_lead, t_min = slowest_ahead(pred, lead=0.4)
+    assert abs(t_min - _m.pi / 8) < 0.02 and abs(v_lead - 0.3 * abs(_m.cos(1.6))) < 0.01
+    assert swing_timing_ok(v_lead, t_min, lead=0.4)                  # 0.39 s vs 0.4 s: go
+    v2, t2 = slowest_ahead(pred, lead=0.8)
+    assert not swing_timing_ok(v2, t2, lead=0.8)                     # fast at 0.8 s and the minimum is at 0.39
+    assert swing_timing_ok(0.05, None, lead=0.8)                     # hanging still: always fine

@@ -56,6 +56,13 @@ sideways by  s(d) shift,  s(d) = c min(1, d / d0),  shift = -grasp_offset a - R_
 which puts the camera's optical axis (parallel to n) through the rocket point in TRACK and fades to the jaw
 axis as the standoff closes (feedforward sdot shift, sdot = c ddot / d0 while d < d0).
 
+Catching a swing (lab, 2026-12-04, "it looks at the rocket and acts 2 s later"): (1) the low-pass above lags
+a moving rocket by v target_tau, so its output is p_f + target_tau v_f (no lag on a constant velocity);
+(2) when the rocket is out of view at the end of APPROACH and in CLAMP, the reference used the last seen
+position standing still. With blind_extrapolation > 0 it dead-reckons instead:
+p = p_last + v_last h, h = min(t - t_last, blind_extrapolation), with feedforward v_last while h is under the
+cap, so the jaws go where the rocket is heading, not where it was last seen.
+
 BRAKE: v_ref(t) = v0 max(0, 1 - t / T_b), T_b = |v0| / brake_decel (constant deceleration, so the peak
 force on the rocket and the line is rocket_mass * brake_decel); orientation held.
 """
@@ -180,7 +187,7 @@ class GraspReference:
                  min_horizontal_dist=0.05, min_axis_z=0.3,
                  blend_time=0.8, blend_min_jump=0.01, blend_min_angle=0.05,
                  approach_lag_ok=0.02, approach_lag_stop=0.04, target_tau=0.0, coast_time=0.0,
-                 center_camera=0.0, camera_xy=(-0.025, 0.13)):
+                 center_camera=0.0, camera_xy=(-0.025, 0.13), blind_extrapolation=0.0):
         if parse_axis(approach_axis)[0] == parse_axis(closing_axis)[0]:
             raise ValueError('approach_axis and closing_axis must be different axes')
         self.grasp_offset = float(grasp_offset)
@@ -204,6 +211,8 @@ class GraspReference:
         self.target_tau = float(target_tau)
         self.coast_time = float(coast_time)
         self.center_camera = float(np.clip(center_camera, 0.0, 1.0))
+        self.blind_extrapolation = max(0.0, float(blind_extrapolation))
+        self._last_rocket_t = None
         self.camera_xy = np.asarray(camera_xy, dtype=float).reshape(2)
         if not 0.0 <= self.approach_lag_ok < self.approach_lag_stop:
             raise ValueError('need 0 <= approach_lag_ok < approach_lag_stop')
@@ -390,18 +399,18 @@ class GraspReference:
 
         if mode in FOLLOW_MODES:
             if rocket is None or not rocket.get('valid', True):
-                if mode == 'APPROACH' and self._last_rocket is not None:
+                if mode in ('APPROACH', 'CLAMP') and self._last_rocket is not None:
                     # Blind part of the approach (the camera is too close to see the rocket): finish the
                     # standoff profile toward the last valid rocket state, without its velocity. Holding the
                     # last reference here froze d(t) and APPROACH never ended. Whether going on blind is
                     # allowed at all is decided by readiness (blind commit) and the FSM, not here.
-                    still = dict(self._last_rocket, velocity=np.zeros(3), angular_velocity=np.zeros(3), valid=True)
-                    return self._follow(mode, tau, still, dt, rate)
+                    return self._follow(mode, tau, self._dead_reckon(t), dt, rate)
                 if mode == 'TRACK' and self._can_coast(rocket):
                     coast = dict(rocket, velocity=np.zeros(3), angular_velocity=np.zeros(3), valid=True)
                     return self._follow(mode, tau, coast, dt, rate)
                 return self._hold_last()
             self._last_rocket = dict(rocket)
+            self._last_rocket_t = t
             return self._follow(mode, tau, rocket, dt, rate)
         if mode == 'BRAKE':
             self.d = 0.0
@@ -418,6 +427,15 @@ class GraspReference:
         return dict(pose=(np.eye(4) if self._last_pose is None else self._last_pose.copy()),
                     twist=np.zeros(6), standoff=float(self.d), reachable=self._last_reachable,
                     active=False, n=None if self.n is None else self.n.copy())
+
+    def _dead_reckon(self, t):
+        """Last valid rocket state carried forward with its velocity (see "Catching a swing")."""
+        last = self._last_rocket
+        v = np.asarray(last.get('velocity', np.zeros(3)), dtype=float)
+        h = 0.0 if self._last_rocket_t is None else min(max(t - self._last_rocket_t, 0.0), self.blind_extrapolation)
+        moving = h < self.blind_extrapolation
+        return dict(last, position=np.asarray(last['position'], dtype=float) + v * h,
+                    velocity=v if moving else np.zeros(3), angular_velocity=np.zeros(3), valid=True)
 
     def _can_coast(self, rocket):
         """TRACK may follow an invalid rocket state that still comes from recent detections (see docstring)."""
@@ -436,7 +454,7 @@ class GraspReference:
         p_f = self._filt[0] + alpha * (p - self._filt[0])
         v_f = self._filt[1] + alpha * (v - self._filt[1])
         self._filt = (p_f, v_f)
-        return p_f.copy(), v_f.copy()
+        return p_f + self.target_tau * v_f, v_f.copy()       # + tau v: no lag on a steady motion
 
     def _follow(self, mode, tau, rocket, dt, rate=1.0):
         p_r = np.asarray(rocket['position'], dtype=float)

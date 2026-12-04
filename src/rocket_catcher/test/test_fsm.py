@@ -343,3 +343,19 @@ def test_retrack_after_a_miss_and_unlimited_retries():
     c.step(seen(abort=True, standoff=0.1))
     assert transitions(c.step(seen(rocket_valid=False, rocket_age=1.0))) == []
     assert c.fsm.state == RETREAT
+
+
+def test_swing_timing_waits_for_a_good_moment_then_gives_up():
+    c = Clock(CatcherFSM(FsmParams(swing_timing=True, max_timing_wait=0.5)))
+    c.step(seen(detection_rate=0.0))
+    c.run_until(TRACK, seen)
+    for _ in range(20):
+        assert transitions(c.step(seen(ready=True, timing_ok=False))) == []
+    acts = c.step(seen(ready=True, timing_ok=True, timing_note='slow'))
+    assert transitions(acts) == [APPROACH] and 'timed' in acts[0][3]
+    # never a good moment: go after max_timing_wait of continuous readiness
+    c = Clock(CatcherFSM(FsmParams(swing_timing=True, max_timing_wait=0.5)))
+    c.step(seen(detection_rate=0.0))
+    c.run_until(TRACK, seen)
+    acts = c.run_until(APPROACH, lambda: seen(ready=True, timing_ok=False))
+    assert 'anyway' in [a for a in acts if a[0] == 'transition'][0][3]
