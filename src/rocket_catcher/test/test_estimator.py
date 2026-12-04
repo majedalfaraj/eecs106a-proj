@@ -221,3 +221,24 @@ def test_detection_rate_with_stamp_jitter():
     assert est.frame_period() == pytest.approx(1.0 / FPS, rel=0.02)
     rates = [est.detection_rate(t) for t in np.arange(1.0, 3.0, 0.01)]
     assert min(rates) > 0.85
+
+
+def test_detection_rate_counts_processed_frames():
+    """Perception processes every other camera frame and finds the rocket in all of them: the rate is 1,
+    not the 0.5 the arrival-time estimate would give (lab, 2026-12-03)."""
+    est = RocketEstimator(EstimatorParams())
+    for k in range(40):
+        t = k * (2.0 / 30.0)
+        est.add_frame(t)
+        est.add_measurement(t, np.array([0.3, 0.5, 0.4]))
+    assert est.detection_rate(t) > 0.95
+
+
+def test_detection_rate_counts_misses():
+    est = RocketEstimator(EstimatorParams())
+    for k in range(40):
+        t = k * 0.05
+        est.add_frame(t)
+        if k % 2 == 0:
+            est.add_measurement(t, np.array([0.3, 0.5, 0.4]))
+    assert 0.4 <= est.detection_rate(t) <= 0.6

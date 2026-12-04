@@ -132,6 +132,7 @@ class RocketEstimator:
         self._window = []
         self._accepted_times = []
         self._arrivals = []            # every measurement time (accepted or not), for the frame period
+        self._frames = []              # times of every frame perception processed, hit or miss (add_frame)
         self._rejections = 0
         self._last_accepted_t = None
         self._fit_cache = None
@@ -282,8 +283,21 @@ class RocketEstimator:
         base = float(np.percentile(gaps, self.p.period_percentile))
         return float(np.mean(gaps[gaps <= 1.5 * base]))
 
+    def add_frame(self, t):
+        """Note one frame that perception processed, whether or not it found the rocket (main.py: every
+        /rocket_points message, which process_pointcloud publishes empty on a miss)."""
+        t = float(t)
+        self._frames.append(t)
+        self._frames = [x for x in self._frames if x > t - self.p.detection_window]
+
     def detection_rate(self, t_now):
         recent = [t for t in self._accepted_times if t > t_now - self.p.detection_window]
+        frames = [t for t in self._frames if t > t_now - self.p.detection_window]
+        if frames:
+            # Measured directly: detections / frames perception actually processed. The arrival-time
+            # estimate below counts camera frames that perception skipped (it runs ~20 Hz on a 30 Hz
+            # camera) as misses, which capped the rate near 0.67 in the lab (2026-12-03).
+            return float(np.clip(len(recent) / len(frames), 0.0, 1.0))
         expected = self.p.detection_window / max(self.frame_period(), 1e-3)
         return float(np.clip(len(recent) / expected, 0.0, 1.0)) if expected > 0 else 0.0
 
