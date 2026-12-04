@@ -31,6 +31,12 @@ RealSense has a minimum depth, so in the last centimetres of APPROACH the cloud 
 off there throws away a nearly finished grasp, so below blind_standoff the attempt is committed: only
 position_error (with its own larger limit blind_position_error_abort), orientation_error and reachable may
 still abort, and a stale / invalid rocket state does not. Missing arm data always aborts.
+
+Arm lag during APPROACH (lab, 2026-12-04): the move-in reference runs at up to ~0.28 m/s (0.15 m min-jerk in
+1 s), so the arm trails it by a few cm and the 1.5x abort limits on position_error (3 cm) and relative_speed
+(0.15 m/s) ended every approach ~0.3 s in. Above blind_standoff, APPROACH therefore aborts on the rocket
+checks and reachable as before, but on the arm-tracking checks only past approach_position_error_abort /
+approach_orientation_error_abort, and never on relative_speed. ASSUMPTION: 6 cm and 25 deg.
 """
 import math
 
@@ -42,6 +48,7 @@ CHECK_NAMES = ('position_error', 'orientation_error', 'relative_speed', 'measure
                'detection_rate', 'fit_residual', 'rocket_speed', 'reachable')
 ACTIVE_MODES = ('TRACK', 'APPROACH')
 BLIND_ABORT_CHECKS = ('position_error', 'orientation_error', 'reachable')
+TRACKING_CHECKS = ('position_error', 'orientation_error', 'relative_speed')
 ARM_PROBLEMS = ('no_arm_data',)
 _TIME_EPS = 1e-9
 
@@ -65,7 +72,8 @@ class ReadinessMonitor:
                  relative_speed_max=0.10, measurement_age_max=0.25, measurement_age_relaxed=0.50,
                  detection_rate_min=0.80, fit_residual_max=0.01, rocket_speed_max=0.30,
                  hold_time=0.5, abort_factor=1.5, blind_standoff=0.08,
-                 blind_commit=True, blind_position_error_abort=0.05):
+                 blind_commit=True, blind_position_error_abort=0.05,
+                 approach_position_error_abort=0.06, approach_orientation_error_abort=math.radians(25.0)):
         if abort_factor < 1.0:
             raise ValueError('abort_factor must be >= 1 (abort limit outside the pass threshold)')
         self.position_error_max = float(position_error_max)
@@ -81,6 +89,8 @@ class ReadinessMonitor:
         self.blind_standoff = float(blind_standoff)
         self.blind_commit = bool(blind_commit)
         self.blind_position_error_abort = float(blind_position_error_abort)
+        self.approach_position_error_abort = float(approach_position_error_abort)
+        self.approach_orientation_error_abort = float(approach_orientation_error_abort)
         self._pass_since = None
         self._last_mode = None
 
@@ -181,6 +191,11 @@ class ReadinessMonitor:
                             if n in BLIND_ABORT_CHECKS and n != 'position_error']
             blind_aborts.append(not (position_error <= self.blind_position_error_abort))   # NaN aborts
             abort = any(p in ARM_PROBLEMS for p in problems) or any(blind_aborts)
+        elif mode == 'APPROACH':
+            aborts = [r[1] for n, r in zip(CHECK_NAMES, results) if n not in TRACKING_CHECKS]
+            aborts.append(not (position_error <= self.approach_position_error_abort))         # NaN aborts
+            aborts.append(not (orientation_error <= self.approach_orientation_error_abort))
+            abort = stale or any(aborts)
         else:
             abort = stale or any_abort
         if mode not in ACTIVE_MODES:

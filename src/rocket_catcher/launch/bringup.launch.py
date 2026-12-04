@@ -10,8 +10,8 @@
 #     (for arm tests without a camera; without the camera rs_launch would exit and, through the
 #     shutdown handler, take everything down);
 #   * the lab 5 ik_planner node and lab 7 aruco include are not used here;
-#   * catcher_rviz:=true (default) opens RViz with config/catcher.rviz (robot, base_link + grasp_tcp,
-#     rocket markers, /rocket_pose, /catcher/goal) instead of MoveIt's RViz; catcher_rviz:=false = lab RViz.
+#   * catcher_rviz:=true opens RViz with config/catcher.rviz (robot, base_link + grasp_tcp, rocket points
+#     and markers, /rocket_pose, /catcher/goal) instead of MoveIt's RViz. Default false = the lab RViz.
 # main.py is NOT launched here: run it in its own terminal (`ros2 run rocket_catcher main ...`), like lab 7.
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, RegisterEventHandler, EmitEvent
@@ -47,7 +47,7 @@ def generate_launch_description():
         DeclareLaunchArgument("use_fake_rocket", default_value="false",
                               description="true: no camera / perception, fake_rocket publishes /rocket_pose"),
         DeclareLaunchArgument("fake_pattern", default_value="still", description="still | sway | circle"),
-        DeclareLaunchArgument("catcher_rviz", default_value="true",
+        DeclareLaunchArgument("catcher_rviz", default_value="false",
                               description="true: RViz with config/catcher.rviz; false: MoveIt's RViz (as in the labs)"),
     ]
 
@@ -123,7 +123,7 @@ def generate_launch_description():
         package='rviz2',
         executable='rviz2',
         name='catcher_rviz',
-        output='log',
+        output='screen',     # RViz errors show in the bringup terminal
         arguments=['-d', os.path.join(pkg_share, 'config', 'catcher.rviz')],
         condition=IfCondition(PythonExpression(["'", catcher_rviz, "' == 'true' and '", launch_rviz, "' == 'true'"])),
     )

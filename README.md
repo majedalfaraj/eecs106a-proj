@@ -68,11 +68,11 @@ ros2 launch rocket_catcher bringup.launch.py rocket_color:=orange
 #                                 640x480x30 may make the colored cloud faster (untested)
 #   rocket_color:=red             loads config/rockets/red.yaml into process_pointcloud
 #   launch_rviz:=false            no RViz at all
-#   catcher_rviz:=false           MoveIt's RViz from the labs instead of config/catcher.rviz
+#   catcher_rviz:=true            RViz with config/catcher.rviz instead of MoveIt's (untested on the lab PC)
 #   use_fake_rocket:=true fake_pattern:=sway   no camera, no perception: fake_rocket publishes the rocket
 ```
 
-RViz opens with `config/catcher.rviz`: the robot, the `base_link` and `grasp_tcp` frames, the rocket markers, `/rocket_pose` and the `/catcher/goal` axes (blue axis points at the rocket). To change the layout, edit it in RViz and use File > Save Config As over `src/rocket_catcher/config/catcher.rviz`, then rebuild.
+RViz opens as in the labs (MoveIt's). With `catcher_rviz:=true` it opens `config/catcher.rviz` instead: the robot, the `base_link` and `grasp_tcp` frames, the rocket markers, `/rocket_pose` and the `/catcher/goal` axes (blue axis points at the rocket). To change the layout, edit it in RViz and use File > Save Config As over `src/rocket_catcher/config/catcher.rviz`, then rebuild.
 
 As in the labs, if any launched process exits, everything shuts down.
 

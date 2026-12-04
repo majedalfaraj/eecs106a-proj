@@ -104,18 +104,38 @@ def test_hysteresis_band_not_ready_not_abort(rocket_kw, g_shift, failing):
     ({}, 0.031),
 ])
 def test_beyond_abort_factor_aborts(rocket_kw, g_shift):
-    r = tick(ReadinessMonitor(), 0.0, mode='APPROACH', rocket_kw=rocket_kw, g_tcp=shift_z(g_shift))
+    r = tick(ReadinessMonitor(), 0.0, mode='TRACK', rocket_kw=rocket_kw, g_tcp=shift_z(g_shift))
     assert r['abort'] and not r['ready']
+
+
+@pytest.mark.parametrize('rocket_kw', [
+    {'measurement_age': 0.4}, {'detection_rate': 0.5}, {'velocity': np.array([0.5, 0.0, 0.0])},
+])
+def test_approach_still_aborts_on_rocket_checks(rocket_kw):
+    r = tick(ReadinessMonitor(), 0.0, mode='APPROACH', rocket_kw=rocket_kw)
+    assert r['abort']
+
+
+def test_approach_tolerates_arm_lag_but_not_a_big_error():
+    """Lab 2026-12-04: the arm trails the moving approach reference by a few cm and m/s fractions."""
+    mon = ReadinessMonitor()
+    lag = tick(mon, 0.0, mode='APPROACH', g_tcp=shift_z(0.04), pdot_tcp=np.array([0.0, 0.25, 0.0]))
+    assert not lag['abort']
+    assert not lag['check_passed'][0] and not lag['check_passed'][2]       # still reported as failing
+    assert tick(mon, 0.01, mode='APPROACH', g_tcp=shift_z(0.07))['abort']    # past 6 cm
+    g_tilt = g_ref() @ make_g(exp_so3([math.radians(30.0), 0.0, 0.0]), [0, 0, 0])
+    assert tick(mon, 0.02, mode='APPROACH', g_tcp=g_tilt)['abort']          # past 25 deg
+    assert tick(mon, 0.03, mode='TRACK', g_tcp=shift_z(0.04))['abort']      # TRACK keeps the 1.5x limit
 
 
 def test_orientation_and_relative_speed_checks():
     mon = ReadinessMonitor()
     g_tilt = g_ref() @ make_g(exp_so3([math.radians(12.0), 0.0, 0.0]), [0, 0, 0])
-    r = tick(mon, 0.0, mode='APPROACH', g_tcp=g_tilt)
+    r = tick(mon, 0.0, mode='TRACK', g_tcp=g_tilt)
     assert r['orientation_error'] == pytest.approx(math.radians(12.0))
     assert not r['check_passed'][1] and not r['abort']
     g_tilt = g_ref() @ make_g(exp_so3([math.radians(20.0), 0.0, 0.0]), [0, 0, 0])
-    assert tick(mon, 0.01, mode='APPROACH', g_tcp=g_tilt)['abort']
+    assert tick(mon, 0.01, mode='TRACK', g_tcp=g_tilt)['abort']
     w = np.array([0.0, 0.0, 0.5])
     r = tick(mon, 0.02, mode='APPROACH', ref_kw={'twist': np.r_[0, 0, 0, w]}, pdot_tcp=np.zeros(3))
     assert r['relative_speed'] == pytest.approx(np.linalg.norm(np.cross(w, g_ref()[:3, 3])))
@@ -234,7 +254,7 @@ def test_blind_commit_still_aborts_on_a_position_jump_pose_or_unreachable():
     r = tick(mon, 0.0, mode='APPROACH', ref_kw=blind, rocket_kw={'detection_rate': 0.2}, g_tcp=shift_z(0.06))
     assert r['committed'] and r['abort']                       # 6 cm > blind_position_error_abort 5 cm
     assert not tick(mon, 0.005, mode='APPROACH', ref_kw=blind, g_tcp=shift_z(0.04))['abort']
-    assert tick(mon, 0.006, mode='APPROACH', ref_kw={'standoff': 0.10}, g_tcp=shift_z(0.04))['abort']
+    assert tick(mon, 0.006, mode='APPROACH', ref_kw={'standoff': 0.10}, g_tcp=shift_z(0.07))['abort']
     assert tick(ReadinessMonitor(blind_position_error_abort=0.03), 0.0, mode='APPROACH', ref_kw=blind,
                 g_tcp=shift_z(0.04))['abort']
     g_tilt = g_ref() @ make_g(exp_so3([math.radians(20.0), 0.0, 0.0]), [0, 0, 0])

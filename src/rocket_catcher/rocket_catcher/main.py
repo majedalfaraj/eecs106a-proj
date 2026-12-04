@@ -80,9 +80,12 @@ class RocketCatcher(Node):
 
         self.args = args
         self.tf_buffer = Buffer()
-        # spin_thread: /tf (~500 Hz) gets its own thread. On this node it shared the one-callback-per-step
+        # /tf (~500 Hz) gets its own node and thread. On this node it shared the one-callback-per-step
         # spin_once of the control loop with every other topic and pushed the rocket detections 0.5-1 s behind.
-        self.tf_listener = TransformListener(self.tf_buffer, self, spin_thread=True)
+        # node=None matters: with node=self, spin_thread adds THIS node to a second executor, both executors
+        # take from the same subscriptions at once and rclpy crashes in take_message
+        # ("Unable to convert call argument to Python object", lab 2026-12-04).
+        self.tf_listener = TransformListener(self.tf_buffer, None, spin_thread=True)
 
         self.twists = UR7E_TWISTS
         self.current_joint_state = None
