@@ -334,6 +334,7 @@ class CatcherFSM:
         self._search_good_since = None
         self._started = False
         self._t = 0.0
+        self._last_valid_t = None    # last step with a valid rocket state (see _lost)
         self._in = FsmInputs()
 
     def time_in_state(self):
@@ -354,6 +355,8 @@ class CatcherFSM:
     def step(self, t, inputs):
         self._t = float(t)
         self._in = inputs
+        if inputs.rocket_valid or self._last_valid_t is None:
+            self._last_valid_t = self._t
         actions = []
         if not self._started:
             self._started = True
@@ -438,7 +441,11 @@ class CatcherFSM:
         return actions
 
     def _lost(self, timeout):
-        return (not self._in.rocket_valid) or self._in.rocket_age > timeout
+        """Lost = no valid rocket state for `timeout`, or no detection for `timeout`. A single invalid tick
+        (the estimator's window briefly too short after a miss or an outlier re-lock) used to end TRACK at
+        once and the state flapped TRACK <-> SEARCH in the lab (2026-12-03). While invalid, main.py sends
+        zero velocity and the reference holds, so waiting out the timeout is safe."""
+        return (self._t - self._last_valid_t > timeout) or self._in.rocket_age > timeout
 
     def _go(self, target, reason, effect):
         source = self.state

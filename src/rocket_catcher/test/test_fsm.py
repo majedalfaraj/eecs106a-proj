@@ -121,8 +121,22 @@ def test_approach_abort_is_a_miss_and_lost_only_above_blind_standoff():
     c = to_approach()
     c.step(seen(rocket_valid=False, standoff=0.05))        # blind: keep going
     assert c.fsm.state == APPROACH
-    assert transitions(c.step(seen(rocket_valid=False, standoff=0.1))) == [SEARCH]
+    assert transitions(c.step(seen(rocket_valid=False, standoff=0.1))) == []      # one bad tick: not lost yet
+    assert transitions(c.step(seen(rocket_valid=False, standoff=0.1), dt=0.7)) == [SEARCH]
     assert c.fsm.retry_count == 0
+
+
+def test_track_survives_brief_invalid_ticks():
+    """Lab 2026-12-03: one invalid estimator tick flipped TRACK -> SEARCH. Only invalid for longer than
+    lost_timeout (0.5 s) is lost."""
+    c = Clock(CatcherFSM())
+    c.run_until(TRACK, seen)
+    for _ in range(3):
+        c.step(seen(rocket_valid=False))
+        assert c.fsm.state == TRACK
+        c.step(seen())
+    c.step(seen(rocket_valid=False))
+    assert transitions(c.step(seen(rocket_valid=False), dt=0.6)) == [SEARCH]
 
 
 def test_clamp_and_verify_timeouts_and_missed_grasp():
