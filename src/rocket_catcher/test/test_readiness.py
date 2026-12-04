@@ -187,8 +187,13 @@ def test_missing_inputs_not_ready_and_abort():
     r = mon.update(1.0, 'APPROACH', None, None, None, None)
     assert r['abort'] and not r['ready'] and r['score'] == 0.0
     assert {'no_reference', 'no_rocket_state', 'no_arm_data'} <= set(r['failed'])
-    r = mon.update(1.0, 'APPROACH', make_ref(), make_rocket(valid=False), g, pdot)
+    r = mon.update(1.0, 'TRACK', make_ref(), make_rocket(valid=False), g, pdot)
     assert r['abort'] and 'rocket_invalid' in r['failed']
+    # in APPROACH a short invalid blip (fresh measurement) is not an abort; an old measurement still is
+    r = mon.update(1.0, 'APPROACH', make_ref(), make_rocket(valid=False), g, pdot)
+    assert not r['abort'] and not r['ready'] and 'rocket_invalid' in r['failed']
+    r = mon.update(1.0, 'APPROACH', make_ref(), make_rocket(valid=False, measurement_age=0.6), g, pdot)
+    assert r['abort'] and 'measurement_age' in r['aborted_by']
     assert mon.update(1.0, 'APPROACH', make_ref(active=False), make_rocket(), g, pdot)['abort']
     assert not mon.update(1.0, 'SEARCH', None, None, None, None)['abort']
 
@@ -225,7 +230,7 @@ def test_tcp_point_velocity_matches_finite_difference():
 @pytest.mark.parametrize('rocket_kw', [
     {'detection_rate': 0.2},
     {'measurement_age': 0.9},
-    {'valid': False},
+    {'valid': False, 'measurement_age': 0.9},   # a fresh invalid blip alone no longer aborts above blind
     {'fit_residual': 0.05},
     {'velocity': np.array([0.0, 0.0, 0.9])},
 ])

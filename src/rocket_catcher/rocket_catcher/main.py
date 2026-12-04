@@ -124,7 +124,8 @@ class RocketCatcher(Node):
             # ASSUMPTION: grasp 3 cm below the centroid, or 5 cm below the top end (away from the line at the nose)
             grasp_offset = -0.03 if args.track_point == 'centroid' else -0.05
         self.grasp_offset = grasp_offset
-        self.estimator = RocketEstimator(EstimatorParams(latency_tau=args.latency, lost_timeout=args.lost_timeout))
+        self.estimator = RocketEstimator(EstimatorParams(latency_tau=args.latency, lost_timeout=args.lost_timeout,
+                                                         gate_min=args.gate_min))
         self.grasp_ref = GraspReference(
             grasp_offset=grasp_offset, approach_axis=args.approach_axis, closing_axis=args.closing_axis,
             workspace_min=args.workspace_min, workspace_max=args.workspace_max,
@@ -402,6 +403,28 @@ class RocketCatcher(Node):
                 self.get_logger().warn(f'{line}: {e}')
         self.get_logger().info(f'Pushed rocket profile {path} to /process_pointcloud')
 
+    def set_speed_slider(self, fraction):
+        """--speed_slider: set the pendant speed slider through the UR driver (same subprocess style as
+        push_color_profile). The UR controller scales every motion by the slider, this node's velocity
+        commands too, and the controller here cannot see it: at 20% the arm reached about a fifth of the
+        commanded speed and trailed the rocket (lab, 2026-12-04). The slider stays where it is set after exit."""
+        if not 0.0 < fraction <= 1.0:
+            self.get_logger().error(f'--speed_slider {fraction}: must be in (0, 1], slider left as it is')
+            return
+        cmd = ['ros2', 'service', 'call', '/io_and_status_controller/set_speed_slider',
+               'ur_msgs/srv/SetSpeedSliderFraction', f'{{speed_slider_fraction: {fraction}}}']
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            ok = result.returncode == 0 and 'success=True' in result.stdout
+            detail = (result.stderr or result.stdout).strip()[-200:]
+        except Exception as e:
+            ok, detail = False, str(e)
+        if ok:
+            self.get_logger().info(f'Speed slider set to {fraction:.0%}')
+        else:
+            self.get_logger().warn(f'Could not set the speed slider to {fraction:.0%} ({detail}). '
+                                   'Set it on the teach pendant.')
+
     def poll_keyboard(self):
         """Non-blocking read of a typed command line (x / r / g + Enter)."""
         try:
@@ -545,10 +568,10 @@ class RocketCatcher(Node):
                 self.send_zero()
                 eta = None
                 continue
-            if self.fsm.state in (TRACK, APPROACH) and not rocket.valid and not r['committed']:
-                self.send_zero()            # stale rocket data while following (lab 7 lookup_ar_tag behaviour)
-                eta = None
-                continue
+            # A briefly invalid rocket state (estimator re-locking) used to send zero and reset the PID here, so
+            # the arm jerked to a stop and restarted on every blip (real rocket, 2026-12-04). The reference
+            # already handles it: TRACK holds the last pose, APPROACH goes on toward the last valid rocket state.
+            # The FSM's lost timeout and readiness's measurement_age end the follow when the rocket is gone.
             goal = self.ref['pose'] @ G_TCP_INV       # grasp_tcp goal -> wrist_3_link goal
             Vff = self.ref['twist']
             if eta is None:
@@ -653,6 +676,9 @@ def make_parser():
     parser.add_argument('--lost_timeout', type=float, default=0.45,
                         help='s without a detection before the rocket counts as lost. Lab: detections arrive '
                              '0.10-0.15 s after the camera stamp, so 0.3 was too tight. ASSUMPTION')
+    parser.add_argument('--gate_min', type=float, default=0.05,
+                        help='m, a detection farther than this from the predicted rocket position is treated as an '
+                             'outlier (3 in a row re-lock the track, and the state is invalid until 4 new points)')
     parser.add_argument('--age_max', type=float, default=0.35,
                         help='s, readiness: newest detection must be younger than this (was 0.25). ASSUMPTION')
     parser.add_argument('--detection_rate_min', type=float, default=0.8,
@@ -668,6 +694,8 @@ def make_parser():
                         help='grasp_tcp workspace box min (base_link, m). PLACEHOLDER')
     parser.add_argument('--workspace_max', type=float, nargs=3, default=[0.60, 0.85, 0.80],
                         help='grasp_tcp workspace box max (base_link, m). PLACEHOLDER')
+    parser.add_argument('--speed_slider', type=float, default=None,
+                        help='set the pendant speed slider to this fraction (0-1] at startup; default: leave it')
     parser.add_argument('--Kp', type=float, default=7.0, help='lab 7 Kp')
     parser.add_argument('--Kd', type=float, default=None, help='lab 7 Kd (default 2 * 0.1)')
     parser.add_argument('--Ki', type=float, default=None, help='lab 7 Ki (default 1 / 0.1)')
@@ -693,6 +721,8 @@ def main(args=None):
         node.get_logger().info('Waiting for /joint_states and the wrist TF...')
         node.wait_for_state()
         node.record_start_pose()
+        if parsed_args.speed_slider is not None and not parsed_args.dry_run:
+            node.set_speed_slider(parsed_args.speed_slider)
         node.check_gripper_service()
         node.run_catcher()
     except KeyboardInterrupt:

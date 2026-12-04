@@ -40,6 +40,8 @@ approach_orientation_error_abort, and never on relative_speed. ASSUMPTION: 6 cm 
 The next run still aborted every try at 5.2-5.8 cm, right after the standoff passed blind_standoff, where
 blind_position_error_abort was 5 cm (stricter than above it). It is now 6 cm like the approach limit, and
 the grasp reference paces the move-in so the arm stays within ~4 cm (grasp_reference.py, "Paced approach").
+With the real rocket, APPROACH was also ended by one-tick 'rocket_invalid' blips (the estimator re-locking after
+a jumpy detection) while the arm was 1 cm from the reference; in APPROACH that problem alone no longer aborts.
 """
 import math
 
@@ -202,7 +204,11 @@ class ReadinessMonitor:
             aborts = [r[1] for n, r in zip(CHECK_NAMES, results) if n not in TRACKING_CHECKS]
             aborts.append(not (position_error <= self.approach_position_error_abort))         # NaN aborts
             aborts.append(not (orientation_error <= self.approach_orientation_error_abort))
-            abort = stale or any(aborts)
+            # A short 'rocket_invalid' (estimator window re-locking after an outlier, real rocket 2026-12-04)
+            # does not abort: measurement_age above and the FSM's lost timeout catch a rocket that is gone.
+            dropout_only = [p for p in problems if p != 'rocket_invalid']
+            abort = bool(dropout_only) or any(aborts)
+            problems = dropout_only if abort else problems
             aborted_by = ([n for n, r in zip(CHECK_NAMES, results) if n not in TRACKING_CHECKS and r[1]]
                           + (['position_error'] if not (position_error <= self.approach_position_error_abort) else [])
                           + (['orientation_error'] if not (orientation_error <= self.approach_orientation_error_abort)

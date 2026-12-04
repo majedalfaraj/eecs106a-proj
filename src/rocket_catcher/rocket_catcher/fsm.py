@@ -443,8 +443,8 @@ class CatcherFSM:
     def _lost(self, timeout):
         """Lost = no valid rocket state for `timeout`, or no detection for `timeout`. A single invalid tick
         (the estimator's window briefly too short after a miss or an outlier re-lock) used to end TRACK at
-        once and the state flapped TRACK <-> SEARCH in the lab (2026-12-03). While invalid, main.py sends
-        zero velocity and the reference holds, so waiting out the timeout is safe."""
+        once and the state flapped TRACK <-> SEARCH in the lab (2026-12-03). While invalid, the reference
+        holds (TRACK) or closes on the last valid state (APPROACH), so waiting out the timeout is safe."""
         return (self._t - self._last_valid_t > timeout) or self._in.rocket_age > timeout
 
     def _go(self, target, reason, effect):
