@@ -40,7 +40,7 @@ workspace_min: [-0.60, 0.15, 0.00]
 workspace_max: [0.60, 0.85, 0.80]
 
 # --- detection timing ---
-latency: 0.08             # s, camera-to-command delay used for prediction (not measured)
+latency: 0.0              # s, prediction horizon. 0.08 projected the noisy rocket speed and made the arm jumpy (Dec 4)
 gate_min: 0.10            # m, detections jumping farther than this are outliers (code default 0.05; real rocket jumps)
 lost_timeout: 0.45        # s without a detection before the rocket counts as lost
 age_max: 0.35             # s, newest detection must be younger than this to approach
@@ -50,8 +50,10 @@ stamp: camera             # camera | arrival
 max_stamp_skew: 0.2       # s, warn when a detection is older than this when it reaches main
 
 # --- controller (lab 7) ---
+max_joint_speed: 1.5      # rad/s, cap on each joint speed command (lab 7: 1.0; UR7e hardware ~3). Raise in steps
+target_tau: 0.08          # s, smooths the rocket position the arm follows (0 = off; arm shook without it)
 speed_slider: 0.5         # pendant speed slider set at startup (0-1], null = leave it. The UR scales our velocity
                           # commands by it: at 0.2 the arm trailed the rocket (Dec 4). Raise step by step, e-stop ready.
 Kp: 7.0                   # lab 7 value; first runs on a new setup: main --Kp 3
-Kd: null                  # null = 2 * 0.1 (lab 7)
+Kd: 0.0                   # lab 7 used 2 * 0.1 (null); its kick on every detection step shook the arm (Dec 4)
 Ki: null                  # null = 1 / 0.1 (lab 7)

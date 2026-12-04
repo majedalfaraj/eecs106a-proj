@@ -441,3 +441,39 @@ def test_pace_rate_is_linear_between_the_limits():
     assert gr.pace_rate(None) == 1.0
     with pytest.raises(ValueError):
         GraspReference(approach_lag_ok=0.05, approach_lag_stop=0.04)
+
+
+# ---------------------------------------------------------------- real-rocket smoothing and coasting
+def test_target_smoothing_low_passes_a_jump():
+    gr = GraspReference(n_filter_tau=0.0, blend_time=0.0, target_tau=0.1)
+    r0 = rocket([0.0, 0.55, 0.45])
+    p0 = gr.update(0.0, 'TRACK', r0)['pose'][:3, 3].copy()
+    r1 = rocket([0.0, 0.55, 0.47])                       # 2 cm detection jump
+    p1 = gr.update(0.01, 'TRACK', r1)['pose'][:3, 3]
+    jump = p1[2] - p0[2]
+    assert 0.0 < jump < 0.2 * 0.02                        # alpha = 1 - exp(-0.1) ~ 0.095
+    for k in range(2, 200):
+        out = gr.update(0.01 * k, 'TRACK', r1)
+    assert np.isclose(out['pose'][2, 3] - p0[2], 0.02, atol=1e-4)
+    # off by default: the jump goes straight through
+    gr = GraspReference(n_filter_tau=0.0, blend_time=0.0)
+    p0 = gr.update(0.0, 'TRACK', r0)['pose'][:3, 3].copy()
+    assert np.isclose(gr.update(0.01, 'TRACK', r1)['pose'][2, 3] - p0[2], 0.02)
+
+
+def test_track_coasts_on_recent_points_and_then_holds():
+    gr = GraspReference(n_filter_tau=0.0, blend_time=0.0, coast_time=0.45)
+    gr.update(0.0, 'TRACK', rocket([0.0, 0.55, 0.45]))
+    moved = dict(rocket([0.05, 0.55, 0.45], v=[0.3, 0, 0], valid=False), n_points=2, measurement_age=0.1)
+    out = gr.update(0.05, 'TRACK', moved)
+    p_g = moved['position'] + gr.grasp_offset * moved['axis']
+    assert np.allclose(out['pose'][:3, 3], p_g - D0 * out['n']) and np.allclose(out['twist'], 0.0)
+    old = dict(moved, measurement_age=0.6, position=np.array([0.3, 0.3, 0.3]))
+    held = gr.update(0.1, 'TRACK', old)                  # too old: hold the last reference
+    assert np.allclose(held['pose'], out['pose'])
+    empty = dict(moved, n_points=0, position=np.zeros(3))
+    assert np.allclose(gr.update(0.15, 'TRACK', empty)['pose'], out['pose'])
+    # coasting off by default
+    gr = GraspReference(n_filter_tau=0.0, blend_time=0.0)
+    first = gr.update(0.0, 'TRACK', rocket([0.0, 0.55, 0.45]))
+    assert np.allclose(gr.update(0.05, 'TRACK', moved)['pose'], first['pose'])

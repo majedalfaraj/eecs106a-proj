@@ -129,7 +129,8 @@ class RocketCatcher(Node):
         self.grasp_ref = GraspReference(
             grasp_offset=grasp_offset, approach_axis=args.approach_axis, closing_axis=args.closing_axis,
             workspace_min=args.workspace_min, workspace_max=args.workspace_max,
-            standoff_d0=args.standoff, approach_time=args.approach_time)
+            standoff_d0=args.standoff, approach_time=args.approach_time,
+            target_tau=args.target_tau, coast_time=args.lost_timeout)
         self.readiness = ReadinessMonitor(blind_standoff=args.blind_standoff, rocket_speed_max=args.rocket_speed_max,
                                           measurement_age_max=args.age_max, detection_rate_min=args.detection_rate_min,
                                           position_error_max=args.position_error_max,
@@ -234,8 +235,9 @@ class RocketCatcher(Node):
         return np.asarray(kfs.se3_to_twist(kfs.SE3_to_se3(error_transform)), dtype=float)
 
     def send_velocity(self, joint_velocities):
-        """Caps the joint speeds at 1 rad/s and publishes the joint speeds to /forward_velocity_controller/commands """
-        max_speed = 1
+        """Caps the joint speeds at --max_joint_speed (lab 7: 1 rad/s) and publishes the joint speeds to
+        /forward_velocity_controller/commands """
+        max_speed = min(float(self.args.max_joint_speed), 3.0)    # never above the UR7e joint limits (~3.1 rad/s)
         joint_velocities = np.asarray(joint_velocities, dtype=float)
         if not np.all(np.isfinite(joint_velocities)):
             # NaN / inf would pass the cap below (abs(nan) > 1 is False) and reach the arm: send zeros.
@@ -694,6 +696,11 @@ def make_parser():
                         help='grasp_tcp workspace box min (base_link, m). PLACEHOLDER')
     parser.add_argument('--workspace_max', type=float, nargs=3, default=[0.60, 0.85, 0.80],
                         help='grasp_tcp workspace box max (base_link, m). PLACEHOLDER')
+    parser.add_argument('--max_joint_speed', type=float, default=1.0,
+                        help='rad/s, every joint speed command is scaled down together to stay under this (lab 7: 1)')
+    parser.add_argument('--target_tau', type=float, default=0.0,
+                        help='s, low-pass on the rocket position / velocity the arm follows (0 = off). Real rocket '
+                             'detections move in steps and the arm shook without it')
     parser.add_argument('--speed_slider', type=float, default=None,
                         help='set the pendant speed slider to this fraction (0-1] at startup; default: leave it')
     parser.add_argument('--Kp', type=float, default=7.0, help='lab 7 Kp')

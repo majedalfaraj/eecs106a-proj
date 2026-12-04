@@ -42,6 +42,13 @@ shrinking until it catches up, so it never falls behind by more than ~approach_l
 arm trailed the 1 s move-in by ~5.5 cm and every approach was aborted on position_error. No tcp_pose (as in
 most tests) means rate 1, i.e. the plain timed profile.
 
+Real rocket (lab, 2026-12-04): the target moved in steps at every detection (~15-20 Hz) and the arm shook at
+a 50% speed slider. With target_tau > 0 the rocket position and velocity used here are low-passed first
+(x_f <- x_f + alpha (x - x_f), alpha = 1 - exp(-dt / target_tau)); 0 turns it off. And a swing that leaves the
+camera's small field of view used to hold the arm still in TRACK: with coast_time > 0, TRACK keeps following
+the estimator's (capped) prediction, or the first points of a re-locked track, for up to coast_time after the
+newest detection, with zero feedforward, so the camera follows the swing and finds the rocket again.
+
 BRAKE: v_ref(t) = v0 max(0, 1 - t / T_b), T_b = |v0| / brake_decel (constant deceleration, so the peak
 force on the rocket and the line is rocket_mass * brake_decel); orientation held.
 """
@@ -165,7 +172,7 @@ class GraspReference:
                  n_filter_tau=0.2, use_omega_ff=0.0, brake_decel=0.5,
                  min_horizontal_dist=0.05, min_axis_z=0.3,
                  blend_time=0.8, blend_min_jump=0.01, blend_min_angle=0.05,
-                 approach_lag_ok=0.02, approach_lag_stop=0.04):
+                 approach_lag_ok=0.02, approach_lag_stop=0.04, target_tau=0.0, coast_time=0.0):
         if parse_axis(approach_axis)[0] == parse_axis(closing_axis)[0]:
             raise ValueError('approach_axis and closing_axis must be different axes')
         self.grasp_offset = float(grasp_offset)
@@ -186,6 +193,8 @@ class GraspReference:
         self.blend_min_angle = float(blend_min_angle)
         self.approach_lag_ok = float(approach_lag_ok)
         self.approach_lag_stop = float(approach_lag_stop)
+        self.target_tau = float(target_tau)
+        self.coast_time = float(coast_time)
         if not 0.0 <= self.approach_lag_ok < self.approach_lag_stop:
             raise ValueError('need 0 <= approach_lag_ok < approach_lag_stop')
 
@@ -207,6 +216,7 @@ class GraspReference:
         self._last_rocket = None     # last valid rocket state (for the blind end of APPROACH)
         self.approach_clock = 0.0    # s, paced APPROACH time (see "Paced approach")
         self.pace = 1.0              # latest pace rate in [0, 1] (for logging)
+        self._filt = None            # (position, velocity) of the low-passed rocket (target_tau)
 
     # ------------------------------------------------------------------ helpers
     def set_search_pose(self, g):
@@ -275,6 +285,7 @@ class GraspReference:
         if mode in FOLLOW_MODES and prev not in FOLLOW_MODES:
             self.n = None
             self._last_rocket = None
+            self._filt = None
         if mode == 'BRAKE':
             if self._last_pose is not None:
                 v0 = self._last_pdot.copy()
@@ -376,6 +387,9 @@ class GraspReference:
                     # allowed at all is decided by readiness (blind commit) and the FSM, not here.
                     still = dict(self._last_rocket, velocity=np.zeros(3), angular_velocity=np.zeros(3), valid=True)
                     return self._follow(mode, tau, still, dt, rate)
+                if mode == 'TRACK' and self._can_coast(rocket):
+                    coast = dict(rocket, velocity=np.zeros(3), angular_velocity=np.zeros(3), valid=True)
+                    return self._follow(mode, tau, coast, dt, rate)
                 return self._hold_last()
             self._last_rocket = dict(rocket)
             return self._follow(mode, tau, rocket, dt, rate)
@@ -395,9 +409,29 @@ class GraspReference:
                     twist=np.zeros(6), standoff=float(self.d), reachable=self._last_reachable,
                     active=False, n=None if self.n is None else self.n.copy())
 
+    def _can_coast(self, rocket):
+        """TRACK may follow an invalid rocket state that still comes from recent detections (see docstring)."""
+        if self.coast_time <= 0.0 or rocket is None or int(rocket.get('n_points', 0)) < 1:
+            return False
+        age = float(rocket.get('measurement_age', np.inf))
+        p = np.asarray(rocket.get('position', (np.nan,) * 3), dtype=float)
+        return bool(np.isfinite(age) and age <= self.coast_time and np.all(np.isfinite(p)))
+
+    def _smooth(self, p, v, dt):
+        """First-order low-pass of the rocket position and velocity (target_tau; 0 = off)."""
+        if self.target_tau <= 0.0 or self._filt is None or dt is None or dt <= 0.0:
+            self._filt = (p.copy(), v.copy())
+            return p, v
+        alpha = 1.0 - np.exp(-dt / self.target_tau)
+        p_f = self._filt[0] + alpha * (p - self._filt[0])
+        v_f = self._filt[1] + alpha * (v - self._filt[1])
+        self._filt = (p_f, v_f)
+        return p_f.copy(), v_f.copy()
+
     def _follow(self, mode, tau, rocket, dt, rate=1.0):
         p_r = np.asarray(rocket['position'], dtype=float)
         v_r = np.asarray(rocket.get('velocity', np.zeros(3)), dtype=float)
+        p_r, v_r = self._smooth(p_r, v_r, dt)
         a = np.asarray(rocket.get('axis', (0.0, 0.0, 1.0)), dtype=float)
         a = a / np.linalg.norm(a)
         w = self.use_omega_ff * np.asarray(rocket.get('angular_velocity', np.zeros(3)), dtype=float)

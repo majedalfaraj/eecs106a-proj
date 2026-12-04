@@ -96,7 +96,7 @@ class RocketStateEstimate:
         """The dict GraspReference.update / ReadinessMonitor.update take."""
         return dict(valid=self.valid, position=self.position, velocity=self.velocity, axis=self.axis,
                     angular_velocity=self.angular_velocity, measurement_age=self.measurement_age,
-                    detection_rate=self.detection_rate, fit_residual=self.fit_residual)
+                    detection_rate=self.detection_rate, fit_residual=self.fit_residual, n_points=self.n_points)
 
 
 @dataclass

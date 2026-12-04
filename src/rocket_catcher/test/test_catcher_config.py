@@ -26,7 +26,7 @@ def test_shipped_config_loads_and_has_the_measured_values():
     a = parser.parse_args([])
     assert a.closing_axis == '-x' and a.close_time == 0.5 and a.open_time == 0.5
     assert a.rocket_length == pytest.approx(0.165)
-    assert a.workspace_min == [-0.60, 0.15, 0.00] and a.Kd is None and a.color is None
+    assert a.workspace_min == [-0.60, 0.15, 0.00] and a.Kd == 0.0 and a.color is None
 
 
 def test_command_line_overrides_the_file():
