@@ -25,6 +25,13 @@ approach_time: 1.0        # s, duration of the move-in
 blind_standoff: 0.08      # m, below this the camera is too close and the attempt is committed
 approach_axis: z          # grasp_tcp axis that points at the rocket
 rocket_speed_max: 0.30    # m/s, the rocket must be slower than this to start the approach
+
+# --- when to go in (readiness). All must pass for hold_time. Status line "fail [...]" names the blockers ---
+position_error_max: 0.03  # m, arm within this of the hover point (code default 0.02; real rocket jitters)
+orientation_error_max: 10.0  # deg
+relative_speed_max: 0.20  # m/s, arm vs hover-point velocity (code default 0.10; noisy rocket velocity)
+fit_residual_max: 0.02    # m, scatter of the rocket position (code default 0.01; real cloud noise)
+hold_time: 0.3            # s, all checks passing this long (code default 0.5)
 max_retries: 5            # misses in a row before waiting for 'g'
 unseen_result: holding    # holding | missed: grasp check result when the rocket is hidden after the clamp
 

@@ -27,6 +27,7 @@ Keys (type + Enter in this terminal): x = stop, r = release (in HOLD), g = go (a
 Topics: std_msgs/Empty on /catcher/stop, std_msgs/String on /catcher/command ('stop', 'release', 'go').
 """
 
+import math
 import rclpy
 from rclpy.node import Node
 import numpy as np
@@ -129,7 +130,11 @@ class RocketCatcher(Node):
             workspace_min=args.workspace_min, workspace_max=args.workspace_max,
             standoff_d0=args.standoff, approach_time=args.approach_time)
         self.readiness = ReadinessMonitor(blind_standoff=args.blind_standoff, rocket_speed_max=args.rocket_speed_max,
-                                          measurement_age_max=args.age_max, detection_rate_min=args.detection_rate_min)
+                                          measurement_age_max=args.age_max, detection_rate_min=args.detection_rate_min,
+                                          position_error_max=args.position_error_max,
+                                          orientation_error_max=math.radians(args.orientation_error_max),
+                                          relative_speed_max=args.relative_speed_max,
+                                          fit_residual_max=args.fit_residual_max, hold_time=args.hold_time)
         self.fsm = CatcherFSM(FsmParams(blind_standoff=args.blind_standoff, max_retries=args.max_retries,
                                         search_min_detection=args.search_detection_min,
                                         approach_timeout=2.0 * args.approach_time + 2.0))
@@ -626,6 +631,16 @@ def make_parser():
     parser.add_argument('--closing_axis', type=str, default='-x',
                         help="grasp_tcp axis the jaws close along ('-x' puts the camera above the jaws). MEASURE")
     parser.add_argument('--rocket_speed_max', type=float, default=0.30, help='m/s, readiness: rocket must be slower')
+    parser.add_argument('--position_error_max', type=float, default=0.02,
+                        help='m, readiness: grasp_tcp within this of the TRACK reference to go in')
+    parser.add_argument('--orientation_error_max', type=float, default=10.0,
+                        help='deg, readiness: grasp_tcp orientation error to go in')
+    parser.add_argument('--relative_speed_max', type=float, default=0.10,
+                        help='m/s, readiness: |reference velocity - grasp_tcp velocity| to go in')
+    parser.add_argument('--fit_residual_max', type=float, default=0.01,
+                        help='m, readiness: RMS scatter of the recent rocket positions around the fit')
+    parser.add_argument('--hold_time', type=float, default=0.5,
+                        help='s, readiness: every check must pass this long before going in')
     parser.add_argument('--rocket_length', type=float, default=0.15, help='m (grasp / slip check region)')
     parser.add_argument('--unseen_result', type=str, default='holding', choices=['holding', 'missed'],
                         help='grasp check result when the rocket is not in view after the clamp')
