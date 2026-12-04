@@ -65,6 +65,7 @@ GRIPPER_LENGTH = 0.14
 G_TCP = np.eye(4)
 G_TCP[2, 3] = GRIPPER_LENGTH          # wrist_3_link -> grasp_tcp (same as static_tf_transform.py)
 G_TCP_INV = np.linalg.inv(G_TCP)
+CAMERA_XY = (-0.025, 0.13)            # camera position in wrist_3_link x, y (static_tf_transform.py, lab 7 G1)
 
 # Freshness limits for the arm's own data (ASSUMPTION: starting values; UR joint states come at ~500 Hz)
 JOINT_STATE_TIMEOUT = 0.1    # s
@@ -130,7 +131,8 @@ class RocketCatcher(Node):
             grasp_offset=grasp_offset, approach_axis=args.approach_axis, closing_axis=args.closing_axis,
             workspace_min=args.workspace_min, workspace_max=args.workspace_max,
             standoff_d0=args.standoff, approach_time=args.approach_time,
-            target_tau=args.target_tau, coast_time=args.lost_timeout)
+            target_tau=args.target_tau, coast_time=args.lost_timeout,
+            center_camera=args.center_camera, camera_xy=CAMERA_XY)
         self.readiness = ReadinessMonitor(blind_standoff=args.blind_standoff, rocket_speed_max=args.rocket_speed_max,
                                           measurement_age_max=args.age_max, detection_rate_min=args.detection_rate_min,
                                           position_error_max=args.position_error_max,
@@ -141,7 +143,7 @@ class RocketCatcher(Node):
         self.fsm = CatcherFSM(FsmParams(blind_standoff=args.blind_standoff, max_retries=args.max_retries,
                                         search_min_detection=args.search_detection_min,
                                         approach_timeout=2.0 * args.approach_time + 2.0,
-                                        close_standoff=args.close_standoff))
+                                        close_standoff=args.close_standoff, retrack=args.retrack))
         self.gripper = GripperModel(args.gripper_start, args.close_time, args.open_time)
         self.grasp_check = GraspCheck(unseen_result=args.unseen_result)
         self.slip_watch = SlipWatch()
@@ -676,7 +678,13 @@ def make_parser():
     parser.add_argument('--rocket_length', type=float, default=0.15, help='m (grasp / slip check region)')
     parser.add_argument('--unseen_result', type=str, default='holding', choices=['holding', 'missed'],
                         help='grasp check result when the rocket is not in view after the clamp')
-    parser.add_argument('--max_retries', type=int, default=5, help="misses in a row before waiting for 'go'")
+    parser.add_argument('--max_retries', type=int, default=5,
+                        help="misses in a row before waiting for 'go' (0 = never wait)")
+    parser.add_argument('--retrack', type=int, default=0, choices=[0, 1],
+                        help='1: after a miss, track again as soon as the jaws are open instead of going home first')
+    parser.add_argument('--center_camera', type=float, default=0.0,
+                        help='0-1: in TRACK, shift the arm so the camera looks straight at the rocket (1) instead '
+                             'of the jaws (0). The shift fades out during the approach')
     parser.add_argument('--gripper_start', type=str, default='open', choices=['open', 'closed', 'unknown'],
                         help='state of the jaws at startup (/toggle_gripper has no feedback)')
     parser.add_argument('--close_time', type=float, default=0.6, help='s the jaws take to close. MEASURE')

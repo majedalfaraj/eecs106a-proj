@@ -327,3 +327,19 @@ def test_early_close_commits_the_approach():
     # off by default: no early close
     c = to_approach()
     assert grips(c.step(seen(standoff=0.01))) == []
+
+
+def test_retrack_after_a_miss_and_unlimited_retries():
+    c = to_approach(CatcherFSM(FsmParams(retrack=True, max_retries=0)))
+    for k in range(8):
+        c.step(seen(abort=True, standoff=0.1))
+        assert c.fsm.state == RETREAT
+        c.step(seen(gripper='opening'))
+        assert c.fsm.state == RETREAT                          # jaws not open yet
+        assert transitions(c.step(seen())) == [TRACK]         # open + rocket in view: straight back
+        c.run_until(APPROACH, lambda: seen(ready=True))
+    assert c.fsm.retry_count == 8 and not c.fsm.waiting_for_go
+    # without the rocket in view it still goes home
+    c.step(seen(abort=True, standoff=0.1))
+    assert transitions(c.step(seen(rocket_valid=False, rocket_age=1.0))) == []
+    assert c.fsm.state == RETREAT

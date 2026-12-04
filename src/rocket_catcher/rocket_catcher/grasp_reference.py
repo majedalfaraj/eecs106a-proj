@@ -49,6 +49,13 @@ camera's small field of view used to hold the arm still in TRACK: with coast_tim
 the estimator's (capped) prediction, or the first points of a re-locked track, for up to coast_time after the
 newest detection, with zero feedforward, so the camera follows the swing and finds the rocket again.
 
+Camera centring (lab, 2026-12-04): the camera sits 13 cm from the jaw axis (lab 7 G1: wrist_3 x -0.025,
+y 0.13), so with the jaws aimed at the grasp point the rocket was at the edge of the color image (+-21 deg
+vertically at ~0.29 m) and any swing left the view. With center_camera = c > 0 the reference is shifted
+sideways by  s(d) shift,  s(d) = c min(1, d / d0),  shift = -grasp_offset a - R_d[:, :2] camera_xy,
+which puts the camera's optical axis (parallel to n) through the rocket point in TRACK and fades to the jaw
+axis as the standoff closes (feedforward sdot shift, sdot = c ddot / d0 while d < d0).
+
 BRAKE: v_ref(t) = v0 max(0, 1 - t / T_b), T_b = |v0| / brake_decel (constant deceleration, so the peak
 force on the rocket and the line is rocket_mass * brake_decel); orientation held.
 """
@@ -172,7 +179,8 @@ class GraspReference:
                  n_filter_tau=0.2, use_omega_ff=0.0, brake_decel=0.5,
                  min_horizontal_dist=0.05, min_axis_z=0.3,
                  blend_time=0.8, blend_min_jump=0.01, blend_min_angle=0.05,
-                 approach_lag_ok=0.02, approach_lag_stop=0.04, target_tau=0.0, coast_time=0.0):
+                 approach_lag_ok=0.02, approach_lag_stop=0.04, target_tau=0.0, coast_time=0.0,
+                 center_camera=0.0, camera_xy=(-0.025, 0.13)):
         if parse_axis(approach_axis)[0] == parse_axis(closing_axis)[0]:
             raise ValueError('approach_axis and closing_axis must be different axes')
         self.grasp_offset = float(grasp_offset)
@@ -195,6 +203,8 @@ class GraspReference:
         self.approach_lag_stop = float(approach_lag_stop)
         self.target_tau = float(target_tau)
         self.coast_time = float(coast_time)
+        self.center_camera = float(np.clip(center_camera, 0.0, 1.0))
+        self.camera_xy = np.asarray(camera_xy, dtype=float).reshape(2)
         if not 0.0 <= self.approach_lag_ok < self.approach_lag_stop:
             raise ValueError('need 0 <= approach_lag_ok < approach_lag_stop')
 
@@ -447,6 +457,12 @@ class GraspReference:
         p_d = p_g - d * n
         v_g = v_r + np.cross(w, r_ga)
         pdot = v_g - ddot * n
+        if self.center_camera > 0.0 and self.d0 > 0.0:
+            shift = -self.grasp_offset * a - R_d[:, :2] @ self.camera_xy
+            s = self.center_camera * min(1.0, d / self.d0)
+            sdot = self.center_camera * ddot / self.d0 if d < self.d0 else 0.0
+            p_d = p_d + s * shift
+            pdot = pdot + sdot * shift
 
         p_c, pdot_c, clamped = clamp_to_workspace(p_d, pdot, self.wmin, self.wmax, self.rmin)
         pose = np.eye(4)

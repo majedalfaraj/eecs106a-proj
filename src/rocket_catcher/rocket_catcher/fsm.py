@@ -295,7 +295,9 @@ class FsmParams:
     verify_timeout: float = 1.5          # s to wait for the grasp check
     brake_min_time: float = 0.2          # s in BRAKE before it may end
     retreat_timeout: float = 6.0         # s, RETREAT ends after this no matter what (new: it now drives home)
-    max_retries: int = 5                 # misses in a row before SEARCH waits for 'go'
+    max_retries: int = 5                 # misses in a row before SEARCH waits for 'go' (0 = never wait)
+    retrack: bool = False                # after a miss, go back to TRACK as soon as the jaws are open (rocket
+                                         # in view) instead of driving home to the start pose first
     close_standoff: float = 0.0          # m, APPROACH starts closing the jaws below this standoff (0 = only in
                                          # CLAMP). The jaws take ~0.5 s, so closing at the end let a swinging
                                          # rocket move away (lab, 2026-12-04). Once they are closing the try is
@@ -447,10 +449,14 @@ class CatcherFSM:
             if CMD_RELEASE in cmds:
                 return actions + self._go(RETREAT, 'operator release', RELEASE)
         elif s == RETREAT:
+            limit = self.p.max_retries > 0 and self.retry_count >= self.p.max_retries
+            if (self.p.retrack and not self._release and not limit and i.gripper == 'open'
+                    and i.rocket_valid and i.rocket_age <= self.p.lost_timeout):
+                return actions + self._go(TRACK, 'jaws open, rocket in view: tracking again', None)
             done = (i.gripper == 'open' and i.at_search_pose)
             if done or self.time_in_state() >= self.p.retreat_timeout:
                 why = 'back at the start pose' if done else 'retreat timeout'
-                if not self._release and self.retry_count >= self.p.max_retries:
+                if not self._release and limit:
                     self.waiting_for_go = True
                     return actions + self._go(SEARCH, f"{why}; {self.retry_count} misses in a row: waiting for 'go'", None)
                 return actions + self._go(SEARCH, why + ('' if self._release else ', retrying'), None)

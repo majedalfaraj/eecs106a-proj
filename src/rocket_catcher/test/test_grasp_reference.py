@@ -477,3 +477,24 @@ def test_track_coasts_on_recent_points_and_then_holds():
     gr = GraspReference(n_filter_tau=0.0, blend_time=0.0)
     first = gr.update(0.0, 'TRACK', rocket([0.0, 0.55, 0.45]))
     assert np.allclose(gr.update(0.05, 'TRACK', moved)['pose'], first['pose'])
+
+
+def test_center_camera_puts_the_camera_axis_on_the_rocket_and_fades_out():
+    cxy = np.array([-0.025, 0.13])
+    gr = GraspReference(n_filter_tau=0.0, blend_time=0.0, center_camera=1.0, camera_xy=cxy, approach_time=1.0)
+    r = rocket([0.0, 0.55, 0.45])
+    out = gr.update(0.0, 'TRACK', r)
+    g = out['pose']
+    cam = g[:3, 3] + g[:3, :2] @ cxy                       # camera position minus its offset along n
+    n = out['n']
+    off_axis = (r['position'] - cam) - ((r['position'] - cam) @ n) * n
+    assert np.linalg.norm(off_axis) < 1e-9                  # camera optical axis (along n) through the rocket
+    gr.update(0.01, 'APPROACH', r)
+    end = gr.update(1.2, 'APPROACH', r)
+    p_g = r['position'] + gr.grasp_offset * r['axis']
+    assert np.allclose(end['pose'][:3, 3], p_g)              # jaws on the grasp point at the end
+    # feedforward matches the finite difference mid-approach
+    a = gr.update(0.5, 'APPROACH', r)
+    b = gr.update(0.501, 'APPROACH', r)
+    v_fd = (b['pose'][:3, 3] - a['pose'][:3, 3]) / 0.001
+    assert np.allclose(a['twist'][:3], v_fd, atol=2e-3)

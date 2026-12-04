@@ -21,6 +21,9 @@ grasp_offset: null        # m along the rocket axis from the tracked point; null
 
 # --- approach: AGGRESSIVE (Dec 4, Majed: "quick action, no hesitation"). Safer old values in comments ---
 standoff: 0.15            # m, hover distance in TRACK (bigger = wider camera view)
+center_camera: 1.0        # 1 = hover with the CAMERA aimed at the rocket (keeps it mid-frame), 0 = jaws aimed
+                          # at it (rocket at the image edge: the camera is 13 cm off the jaw axis). Fades out
+                          # during the move-in, so the jaws still end on the grasp point
 approach_time: 0.7        # s, duration of the move-in (was 1.0)
 close_standoff: 0.04      # m, start closing the jaws this far out and commit (0 = close at the end)
 approach_abort_error: 0.10  # m, arm this far off the moving target aborts the approach (was 0.06)
@@ -34,7 +37,8 @@ orientation_error_max: 20.0  # deg (was 10)
 relative_speed_max: 0.50  # m/s, arm vs hover-point velocity (was 0.20)
 fit_residual_max: 0.05    # m, scatter of the rocket position (was 0.02)
 hold_time: 0.0            # s, all checks passing this long (was 0.3); 0 = go on the first good tick
-max_retries: 5            # misses in a row before waiting for 'g'
+max_retries: 0            # misses in a row before waiting for 'g' (0 = never wait)
+retrack: 1                # 1 = after a miss, track again right away (no trip home); 0 = go home first
 unseen_result: holding    # holding | missed: grasp check result when the rocket is hidden after the clamp
 
 # --- workspace (base_link, m); where grasp_tcp may go. Not measured yet (computer sits at y ~ 0.875) ---
