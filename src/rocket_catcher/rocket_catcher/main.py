@@ -136,10 +136,12 @@ class RocketCatcher(Node):
                                           position_error_max=args.position_error_max,
                                           orientation_error_max=math.radians(args.orientation_error_max),
                                           relative_speed_max=args.relative_speed_max,
-                                          fit_residual_max=args.fit_residual_max, hold_time=args.hold_time)
+                                          fit_residual_max=args.fit_residual_max, hold_time=args.hold_time,
+                                          approach_position_error_abort=args.approach_abort_error)
         self.fsm = CatcherFSM(FsmParams(blind_standoff=args.blind_standoff, max_retries=args.max_retries,
                                         search_min_detection=args.search_detection_min,
-                                        approach_timeout=2.0 * args.approach_time + 2.0))
+                                        approach_timeout=2.0 * args.approach_time + 2.0,
+                                        close_standoff=args.close_standoff))
         self.gripper = GripperModel(args.gripper_start, args.close_time, args.open_time)
         self.grasp_check = GraspCheck(unseen_result=args.unseen_result)
         self.slip_watch = SlipWatch()
@@ -666,6 +668,11 @@ def make_parser():
                         help='m, readiness: RMS scatter of the recent rocket positions around the fit')
     parser.add_argument('--hold_time', type=float, default=0.5,
                         help='s, readiness: every check must pass this long before going in')
+    parser.add_argument('--approach_abort_error', type=float, default=0.06,
+                        help='m, APPROACH (above blind_standoff) aborts when grasp_tcp is this far off the reference')
+    parser.add_argument('--close_standoff', type=float, default=0.0,
+                        help='m, start closing the jaws during APPROACH below this standoff and commit to the try '
+                             '(0 = close only at the end). The jaws take ~0.5 s')
     parser.add_argument('--rocket_length', type=float, default=0.15, help='m (grasp / slip check region)')
     parser.add_argument('--unseen_result', type=str, default='holding', choices=['holding', 'missed'],
                         help='grasp check result when the rocket is not in view after the clamp')

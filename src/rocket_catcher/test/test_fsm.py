@@ -312,3 +312,18 @@ def test_slip_watch():
     assert not sw.check(0.75) and sw.check(0.85) and 'off the jaw axis' in sw.reason
     sw.start(reg)
     assert not sw.check(5.0)                              # seeing nothing is not a slip
+
+
+def test_early_close_commits_the_approach():
+    c = to_approach(CatcherFSM(FsmParams(close_standoff=0.04)))
+    assert grips(c.step(seen(standoff=0.06))) == []
+    acts = c.step(seen(standoff=0.035))
+    assert grips(acts) == ['close'] and c.fsm.state == APPROACH
+    # committed: neither an abort nor a lost rocket ends it while the jaws close
+    assert transitions(c.step(seen(standoff=0.02, gripper='closing', abort=True))) == []
+    assert transitions(c.step(seen(standoff=0.01, gripper='closing', rocket_valid=False), dt=0.7)) == []
+    acts = c.step(seen(standoff=0.002, gripper='closing'))
+    assert transitions(acts) == [CLAMP] and grips(acts) == ['close']    # GripperModel ignores the 2nd close
+    # off by default: no early close
+    c = to_approach()
+    assert grips(c.step(seen(standoff=0.01))) == []

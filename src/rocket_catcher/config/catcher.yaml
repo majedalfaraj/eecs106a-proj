@@ -19,19 +19,21 @@ color: null               # e.g. pink: push config/rockets/pink.yaml (or ~/rocke
 track_point: centroid     # centroid | top (top is steadier when the rocket is partly out of view)
 grasp_offset: null        # m along the rocket axis from the tracked point; null = -0.03 (centroid) / -0.05 (top)
 
-# --- approach ---
-standoff: 0.15            # m, tracking distance before the approach (choice)
-approach_time: 1.0        # s, duration of the move-in
+# --- approach: AGGRESSIVE (Dec 4, Majed: "quick action, no hesitation"). Safer old values in comments ---
+standoff: 0.15            # m, hover distance in TRACK (bigger = wider camera view)
+approach_time: 0.7        # s, duration of the move-in (was 1.0)
+close_standoff: 0.04      # m, start closing the jaws this far out and commit (0 = close at the end)
+approach_abort_error: 0.10  # m, arm this far off the moving target aborts the approach (was 0.06)
 blind_standoff: 0.08      # m, below this the camera is too close and the attempt is committed
 approach_axis: z          # grasp_tcp axis that points at the rocket
-rocket_speed_max: 0.30    # m/s, the rocket must be slower than this to start the approach
+rocket_speed_max: 1.0     # m/s, the rocket must be slower than this to start the approach (was 0.30)
 
 # --- when to go in (readiness). All must pass for hold_time. Status line "fail [...]" names the blockers ---
-position_error_max: 0.03  # m, arm within this of the hover point (code default 0.02; real rocket jitters)
-orientation_error_max: 10.0  # deg
-relative_speed_max: 0.20  # m/s, arm vs hover-point velocity (code default 0.10; noisy rocket velocity)
-fit_residual_max: 0.02    # m, scatter of the rocket position (code default 0.01; real cloud noise)
-hold_time: 0.3            # s, all checks passing this long (code default 0.5)
+position_error_max: 0.05  # m, arm within this of the hover point (was 0.03)
+orientation_error_max: 20.0  # deg (was 10)
+relative_speed_max: 0.50  # m/s, arm vs hover-point velocity (was 0.20)
+fit_residual_max: 0.05    # m, scatter of the rocket position (was 0.02)
+hold_time: 0.0            # s, all checks passing this long (was 0.3); 0 = go on the first good tick
 max_retries: 5            # misses in a row before waiting for 'g'
 unseen_result: holding    # holding | missed: grasp check result when the rocket is hidden after the clamp
 
@@ -44,7 +46,7 @@ latency: 0.0              # s, prediction horizon. 0.08 projected the noisy rock
 gate_min: 0.10            # m, detections jumping farther than this are outliers (code default 0.05; real rocket jumps)
 lost_timeout: 0.45        # s without a detection before the rocket counts as lost
 age_max: 0.35             # s, newest detection must be younger than this to approach
-detection_rate_min: 0.8   # share of processed frames with a detection, to approach
+detection_rate_min: 0.6   # share of processed frames with a detection, to approach (was 0.8)
 search_detection_min: 0.7 # same, to go from SEARCH to TRACK
 stamp: camera             # camera | arrival
 max_stamp_skew: 0.2       # s, warn when a detection is older than this when it reaches main

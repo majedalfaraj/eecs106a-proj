@@ -296,6 +296,10 @@ class FsmParams:
     brake_min_time: float = 0.2          # s in BRAKE before it may end
     retreat_timeout: float = 6.0         # s, RETREAT ends after this no matter what (new: it now drives home)
     max_retries: int = 5                 # misses in a row before SEARCH waits for 'go'
+    close_standoff: float = 0.0          # m, APPROACH starts closing the jaws below this standoff (0 = only in
+                                         # CLAMP). The jaws take ~0.5 s, so closing at the end let a swinging
+                                         # rocket move away (lab, 2026-12-04). Once they are closing the try is
+                                         # committed: no abort / lost check until CLAMP.
 
 
 @dataclass
@@ -399,6 +403,18 @@ class CatcherFSM:
             if i.ready and i.gripper == 'open':
                 return actions + self._go(APPROACH, 'readiness: ready', None)
         elif s == APPROACH:
+            closing = self.p.close_standoff > 0.0 and i.gripper in ('closing', 'closed')
+            if (self.p.close_standoff > 0.0 and i.gripper == 'open' and np.isfinite(i.standoff)
+                    and i.standoff < self.p.close_standoff):
+                actions.append(('gripper', 'close'))
+                actions.append(('info', f'closing early at standoff {i.standoff:.3f} (committed)'))
+                closing = True
+            if closing:
+                if np.isfinite(i.standoff) and i.standoff <= self.p.standoff_eps:
+                    return actions + self._go(CLAMP, 'standoff closed (jaws already closing)', None)
+                if self.time_in_state() >= self.p.approach_timeout:
+                    return actions + self._go(RETREAT, 'approach timeout', MISS)
+                return actions
             if i.abort:
                 return actions + self._go(RETREAT, 'readiness: abort', MISS)
             blind = np.isfinite(i.standoff) and i.standoff < self.p.blind_standoff
