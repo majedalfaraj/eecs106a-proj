@@ -77,7 +77,7 @@ class RealSensePCSubscriber(Node):
             PointCloud2,
             '/camera/camera/depth/color/points',
             self.pointcloud_callback,
-            10
+            1       # lab 5 had 10: slower than the camera, a queue of 10 adds up to 10 frames of lag
         )
 
         # Publishers

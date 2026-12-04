@@ -79,7 +79,9 @@ class RocketCatcher(Node):
 
         self.args = args
         self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
+        # spin_thread: /tf (~500 Hz) gets its own thread. On this node it shared the one-callback-per-step
+        # spin_once of the control loop with every other topic and pushed the rocket detections 0.5-1 s behind.
+        self.tf_listener = TransformListener(self.tf_buffer, self, spin_thread=True)
 
         self.twists = UR7E_TWISTS
         self.current_joint_state = None
@@ -137,11 +139,13 @@ class RocketCatcher(Node):
         self.last_axis = None           # (stamp, axis) of the latest /rocket_axis
         self.last_joint_speeds = np.zeros(6)
         self._warned_frame = False
-        self._warned_stamp = False   # True = use arrival times (see use_arrival_time)
+        self._use_arrival = (args.stamp == 'arrival')
+        self._callbacks_run = 0      # spin_pending: did spin_once handle anything
 
     # ------------------------------------------------------------------ callbacks
     def joint_state_callback(self, msg):
         """Store current joint state (lab 7) and record the start pose once (lab 5)"""
+        self._callbacks_run += 1
         self.current_joint_state = msg
         self.joint_state_time = self.get_clock().now().nanoseconds * 1e-9
         if self.start_joints is None:
@@ -149,16 +153,19 @@ class RocketCatcher(Node):
             self.get_logger().info('Recorded the start pose, we will come back here to search and after a miss')
 
     def frame_callback(self, msg):
+        self._callbacks_run += 1
         t = rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
-        if self._warned_stamp:                  # same time base as rocket_callback
+        if self._use_arrival:                   # same time base as rocket_callback
             t = self.get_clock().now().nanoseconds * 1e-9
         self.estimator.add_frame(t)
 
     def axis_callback(self, msg):
+        self._callbacks_run += 1
         t = rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
         self.last_axis = (t, np.array([msg.vector.x, msg.vector.y, msg.vector.z]))
 
     def rocket_callback(self, msg):
+        self._callbacks_run += 1
         if msg.header.frame_id not in ('base_link', ''):
             if not self._warned_frame:
                 self.get_logger().error(f'/rocket_pose is in {msg.header.frame_id}, expected base_link: ignored')
@@ -166,13 +173,13 @@ class RocketCatcher(Node):
             return
         t_stamp = rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
         t_arrival = self.get_clock().now().nanoseconds * 1e-9
-        if not self._warned_stamp and use_arrival_time(t_stamp, t_arrival, self.args.stamp, self.args.max_stamp_skew):
-            # latched: switching back and forth would make measurement times jump backwards
-            self._warned_stamp = True
-            if self.args.stamp == 'auto':
-                self.get_logger().warn(f'/rocket_pose stamp is {t_arrival - t_stamp:+.2f} s behind this clock: '
-                                       'using arrival times from now on (see --stamp)')
-        t = t_arrival if self._warned_stamp else t_stamp
+        if abs(t_arrival - t_stamp) > self.args.max_stamp_skew:
+            # Stale detections must stay stale: re-stamping them with the arrival time would make the arm
+            # chase where the rocket was 0.5-1 s ago (lab, 2026-12-03). Only warn.
+            self.get_logger().warn(f'/rocket_pose is {t_arrival - t_stamp:+.2f} s old when it reaches main: perception '
+                                   'or main is falling behind (close RViz point-cloud displays, check `ros2 topic delay '
+                                   '/rocket_pose`)', throttle_duration_sec=2.0)
+        t = t_arrival if self._use_arrival else t_stamp
         p = np.array([msg.point.x, msg.point.y, msg.point.z])
         axis = self.last_axis[1] if (self.last_axis is not None and abs(self.last_axis[0] - t_stamp) < 1e-6) else None
         self.estimator.add_measurement(t, p, axis)
@@ -273,6 +280,16 @@ class RocketCatcher(Node):
         """Calculates the spatial jacobian based on the current joint state"""
         current_position, _ = self.get_joint_state()
         return jfs.spatial_jacobian(self.twists, current_position)
+
+    def spin_pending(self, max_callbacks=50):
+        """Handle every message that is already waiting. rclpy.spin_once runs ONE callback per call, so lab 7's
+        loop (one spin_once per control step) fell behind once /joint_states (500 Hz) and three ~20 Hz rocket
+        topics shared it, and handled detections 0.5-1 s late (lab, 2026-12-03)."""
+        for _ in range(max_callbacks):
+            before = self._callbacks_run
+            rclpy.spin_once(self, timeout_sec=0.0)
+            if self._callbacks_run == before:
+                break
 
     def wait_for_state(self):
         """Block until joint states and the wrist TF are both available."""
@@ -430,6 +447,7 @@ class RocketCatcher(Node):
         last_log = last_pub = 0.0
         while rclpy.ok():
             rclpy.spin_once(self, timeout_sec=self.nominal_dt)
+            self.spin_pending()
             now = self.get_clock().now()
             dt = (now - t_prev).nanoseconds * 1e-9
             if dt < min_dt:
@@ -541,18 +559,6 @@ class RocketCatcher(Node):
         self.get_logger().info(self.fsm.stats_text())
 
 
-def use_arrival_time(t_stamp, t_arrival, mode='auto', max_skew=0.2):
-    """Whether to file /rocket_pose measurements under their arrival time instead of the camera stamp. The
-    estimator compares measurement times with this computer's clock (measurement age, detection rate), so a
-    camera stamp that lags or leads that clock by more than lost_timeout makes every detection look stale.
-    'auto' switches once the gap exceeds max_skew (the caller latches the switch)."""
-    if mode == 'arrival':
-        return True
-    if mode == 'camera':
-        return False
-    return abs(t_arrival - t_stamp) > max_skew
-
-
 def switch_controllers(controller_type):
     """
     Switch ROS2 controllers based on the selected controller type.
@@ -625,11 +631,11 @@ def make_parser():
                         help='readiness: share of processed frames with a detection')
     parser.add_argument('--search_detection_min', type=float, default=0.7,
                         help='SEARCH -> TRACK: share of processed frames with a detection')
-    parser.add_argument('--stamp', default='auto', choices=['auto', 'camera', 'arrival'],
-                        help="Time of each /rocket_pose: the camera stamp, its arrival time, or 'auto' (camera stamp "
-                             "unless it is more than --max_stamp_skew away from this computer's clock)")
+    parser.add_argument('--stamp', default='camera', choices=['camera', 'arrival'],
+                        help="Time of each /rocket_pose: the camera stamp (default) or its arrival time. 'arrival' "
+                             "hides lag, so use it only if the camera clock itself is off")
     parser.add_argument('--max_stamp_skew', type=float, default=0.2,
-                        help="s, largest camera-stamp lag 'auto' accepts before switching to arrival time")
+                        help='s, warn when a /rocket_pose is older than this when it arrives')
     parser.add_argument('--workspace_min', type=float, nargs=3, default=[-0.60, 0.15, 0.00],
                         help='grasp_tcp workspace box min (base_link, m). PLACEHOLDER')
     parser.add_argument('--workspace_max', type=float, nargs=3, default=[0.60, 0.85, 0.80],
