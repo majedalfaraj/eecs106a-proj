@@ -505,6 +505,11 @@ class RocketCatcher(Node):
                 if action[0] == 'transition':
                     _, src, dst, reason = action
                     self.get_logger().info(f'[{src or "-"} -> {dst}] {reason}')
+                    if 'abort' in reason:
+                        vals = ' '.join(f'{k}={r[k]:.3f}' for k in ('position_error', 'orientation_error',
+                                        'relative_speed', 'measurement_age', 'detection_rate', 'rocket_speed'))
+                        self.get_logger().warn(f'abort caused by {r.get("aborted_by")} | {vals} | '
+                                               f'standoff {self.ref["standoff"]:.3f}')
                     self.publish_state()
                     eta = None                      # drop the integrator / derivative history (lab 7 phase 2)
                     if dst == VERIFY and g_tcp is not None:

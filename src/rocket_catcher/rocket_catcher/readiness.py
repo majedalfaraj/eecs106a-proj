@@ -191,16 +191,27 @@ class ReadinessMonitor:
                             if n in BLIND_ABORT_CHECKS and n != 'position_error']
             blind_aborts.append(not (position_error <= self.blind_position_error_abort))   # NaN aborts
             abort = any(p in ARM_PROBLEMS for p in problems) or any(blind_aborts)
+            aborted_by = ([n for n, r in zip(CHECK_NAMES, results)
+                           if n in BLIND_ABORT_CHECKS and n != 'position_error' and r[1]]
+                          + (['position_error'] if not (position_error <= self.blind_position_error_abort) else [])
+                          + [p for p in problems if p in ARM_PROBLEMS])
         elif mode == 'APPROACH':
             aborts = [r[1] for n, r in zip(CHECK_NAMES, results) if n not in TRACKING_CHECKS]
             aborts.append(not (position_error <= self.approach_position_error_abort))         # NaN aborts
             aborts.append(not (orientation_error <= self.approach_orientation_error_abort))
             abort = stale or any(aborts)
+            aborted_by = ([n for n, r in zip(CHECK_NAMES, results) if n not in TRACKING_CHECKS and r[1]]
+                          + (['position_error'] if not (position_error <= self.approach_position_error_abort) else [])
+                          + (['orientation_error'] if not (orientation_error <= self.approach_orientation_error_abort)
+                             else [])
+                          + problems)
         else:
             abort = stale or any_abort
+            aborted_by = [n for n, r in zip(CHECK_NAMES, results) if r[1]] + problems
         if mode not in ACTIVE_MODES:
             ready = False
             abort = False
+            aborted_by = []
 
         failed = [n for n, ok in zip(CHECK_NAMES, check_passed) if not ok] + problems
         return {
@@ -211,5 +222,5 @@ class ReadinessMonitor:
             'check_names': list(CHECK_NAMES), 'check_passed': check_passed,
             'score': score if not stale else 0.0, 'held_time': float(held_time),
             'ready': bool(ready), 'abort': bool(abort), 'committed': bool(committed),
-            'stale': stale, 'failed': failed,
+            'stale': stale, 'failed': failed, 'aborted_by': aborted_by if abort else [],
         }
