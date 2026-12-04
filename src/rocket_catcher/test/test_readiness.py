@@ -251,9 +251,12 @@ def test_blind_commit_ignores_a_missing_rocket_state_but_not_the_arm_data():
 def test_blind_commit_still_aborts_on_a_position_jump_pose_or_unreachable():
     mon = ReadinessMonitor()
     blind = {'standoff': 0.02}
-    r = tick(mon, 0.0, mode='APPROACH', ref_kw=blind, rocket_kw={'detection_rate': 0.2}, g_tcp=shift_z(0.06))
-    assert r['committed'] and r['abort']                       # 6 cm > blind_position_error_abort 5 cm
+    r = tick(mon, 0.0, mode='APPROACH', ref_kw=blind, rocket_kw={'detection_rate': 0.2}, g_tcp=shift_z(0.065))
+    assert r['committed'] and r['abort']                       # 6.5 cm > blind_position_error_abort 6 cm
+    assert r['aborted_by'] == ['position_error']
     assert not tick(mon, 0.005, mode='APPROACH', ref_kw=blind, g_tcp=shift_z(0.04))['abort']
+    # lab 2026-12-04: the arm trailed by 5.5 cm just inside blind_standoff and the old 5 cm limit aborted it
+    assert not tick(mon, 0.0055, mode='APPROACH', ref_kw={'standoff': 0.078}, g_tcp=shift_z(0.055))['abort']
     assert tick(mon, 0.006, mode='APPROACH', ref_kw={'standoff': 0.10}, g_tcp=shift_z(0.07))['abort']
     assert tick(ReadinessMonitor(blind_position_error_abort=0.03), 0.0, mode='APPROACH', ref_kw=blind,
                 g_tcp=shift_z(0.04))['abort']

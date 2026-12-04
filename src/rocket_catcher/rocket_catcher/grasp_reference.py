@@ -34,6 +34,14 @@ g_T over blend_time with s = min_jerk(t / blend_time):
   p = p0 + s (p_T - p0)        pdot = sdot (p_T - p0) + s pdot_T
   R = R0 exp(s phi^)           w = sdot R0 phi + s w_T,   phi = log(R0^T R_T)
 
+Paced approach (lab, 2026-12-04): the APPROACH clock advances only as fast as the arm keeps up. With
+lag = |p_tcp - p_ref| (the previous reference), the min-jerk time runs at rate
+  1 while lag <= approach_lag_ok,  falling linearly to 0 at approach_lag_stop,
+and ddot is scaled by the same rate. When the arm trails (joint speed cap, low Kp) the standoff stops
+shrinking until it catches up, so it never falls behind by more than ~approach_lag_stop. Before this the
+arm trailed the 1 s move-in by ~5.5 cm and every approach was aborted on position_error. No tcp_pose (as in
+most tests) means rate 1, i.e. the plain timed profile.
+
 BRAKE: v_ref(t) = v0 max(0, 1 - t / T_b), T_b = |v0| / brake_decel (constant deceleration, so the peak
 force on the rocket and the line is rocket_mass * brake_decel); orientation held.
 """
@@ -156,7 +164,8 @@ class GraspReference:
                  workspace_min_radius=0.25, standoff_d0=0.15, approach_time=1.0,
                  n_filter_tau=0.2, use_omega_ff=0.0, brake_decel=0.5,
                  min_horizontal_dist=0.05, min_axis_z=0.3,
-                 blend_time=0.8, blend_min_jump=0.01, blend_min_angle=0.05):
+                 blend_time=0.8, blend_min_jump=0.01, blend_min_angle=0.05,
+                 approach_lag_ok=0.02, approach_lag_stop=0.04):
         if parse_axis(approach_axis)[0] == parse_axis(closing_axis)[0]:
             raise ValueError('approach_axis and closing_axis must be different axes')
         self.grasp_offset = float(grasp_offset)
@@ -175,6 +184,10 @@ class GraspReference:
         self.blend_time = float(blend_time)
         self.blend_min_jump = float(blend_min_jump)
         self.blend_min_angle = float(blend_min_angle)
+        self.approach_lag_ok = float(approach_lag_ok)
+        self.approach_lag_stop = float(approach_lag_stop)
+        if not 0.0 <= self.approach_lag_ok < self.approach_lag_stop:
+            raise ValueError('need 0 <= approach_lag_ok < approach_lag_stop')
 
         self.search_pose = None      # 4x4 grasp_tcp pose recorded at startup
         self.mode = None
@@ -192,6 +205,8 @@ class GraspReference:
         self._prev_active = False
         self._prev_holding = False
         self._last_rocket = None     # last valid rocket state (for the blind end of APPROACH)
+        self.approach_clock = 0.0    # s, paced APPROACH time (see "Paced approach")
+        self.pace = 1.0              # latest pace rate in [0, 1] (for logging)
 
     # ------------------------------------------------------------------ helpers
     def set_search_pose(self, g):
@@ -255,6 +270,8 @@ class GraspReference:
         self.mode = mode
         self.t_entry = t
         self.d_entry = self.d
+        self.approach_clock = 0.0
+        self.pace = 1.0
         if mode in FOLLOW_MODES and prev not in FOLLOW_MODES:
             self.n = None
             self._last_rocket = None
@@ -276,7 +293,7 @@ class GraspReference:
         reference just before (startup, or after the arm was held with zero velocity)."""
         mode_changed = mode != self.mode
         prev_pose = None if self._last_pose is None else self._last_pose.copy()
-        out = self._target(t, mode, rocket)
+        out = self._target(t, mode, rocket, tcp_pose)
         holding = out.pop('holding', False)
 
         if not out['active'] or holding:
@@ -327,12 +344,28 @@ class GraspReference:
         self._last_reachable = out['reachable']
         return out
 
-    def _target(self, t, mode, rocket):
+    def pace_rate(self, tcp_pose):
+        """1 while the arm is within approach_lag_ok of the last reference, 0 at approach_lag_stop."""
+        if tcp_pose is None or self._last_pose is None:
+            return 1.0
+        lag = float(np.linalg.norm(np.asarray(tcp_pose, dtype=float)[:3, 3] - self._last_pose[:3, 3]))
+        if not np.isfinite(lag):
+            return 1.0
+        return float(np.clip((self.approach_lag_stop - lag) / (self.approach_lag_stop - self.approach_lag_ok),
+                             0.0, 1.0))
+
+    def _target(self, t, mode, rocket, tcp_pose=None):
         if mode != self.mode:
             self._enter(mode, t)
         dt = None if self._t_prev is None else t - self._t_prev
         self._t_prev = t
         tau = t - self.t_entry
+        rate = 1.0
+        if mode == 'APPROACH':
+            rate = self.pace = self.pace_rate(tcp_pose)
+            if dt is not None and dt > 0.0:
+                self.approach_clock += rate * min(dt, tau)    # tau = 0 on the entry tick
+            tau = self.approach_clock
 
         if mode in FOLLOW_MODES:
             if rocket is None or not rocket.get('valid', True):
@@ -342,10 +375,10 @@ class GraspReference:
                     # last reference here froze d(t) and APPROACH never ended. Whether going on blind is
                     # allowed at all is decided by readiness (blind commit) and the FSM, not here.
                     still = dict(self._last_rocket, velocity=np.zeros(3), angular_velocity=np.zeros(3), valid=True)
-                    return self._follow(mode, tau, still, dt)
+                    return self._follow(mode, tau, still, dt, rate)
                 return self._hold_last()
             self._last_rocket = dict(rocket)
-            return self._follow(mode, tau, rocket, dt)
+            return self._follow(mode, tau, rocket, dt, rate)
         if mode == 'BRAKE':
             self.d = 0.0
             return self._brake_step(tau)
@@ -362,7 +395,7 @@ class GraspReference:
                     twist=np.zeros(6), standoff=float(self.d), reachable=self._last_reachable,
                     active=False, n=None if self.n is None else self.n.copy())
 
-    def _follow(self, mode, tau, rocket, dt):
+    def _follow(self, mode, tau, rocket, dt, rate=1.0):
         p_r = np.asarray(rocket['position'], dtype=float)
         v_r = np.asarray(rocket.get('velocity', np.zeros(3)), dtype=float)
         a = np.asarray(rocket.get('axis', (0.0, 0.0, 1.0)), dtype=float)
@@ -375,6 +408,7 @@ class GraspReference:
         R_d = build_grasp_rotation(a, n, self.approach_axis, self.closing_axis)
 
         d, ddot = standoff_profile(mode, tau, self.d_entry, self.d0, self.approach_time)
+        ddot *= rate                                  # paced clock: d/dt d(clock) = d'(clock) * rate
         self.d = d
         p_d = p_g - d * n
         v_g = v_r + np.cross(w, r_ga)

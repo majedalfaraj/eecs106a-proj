@@ -290,7 +290,7 @@ class FsmParams:
     blind_standoff: float = 0.08         # m, APPROACH standoff below which a lost rocket no longer ends the try
     standoff_eps: float = 0.003          # m, APPROACH is done when the standoff is below this
     approach_timeout: float = 3.0        # s, APPROACH longer than this is a miss (new safety net; main.py sets
-                                         # approach_time + 2 s. ASSUMPTION)
+                                         # 2 * approach_time + 2 s, as the approach is paced. ASSUMPTION)
     clamp_timeout: float = 2.0           # s to wait for the gripper model to report 'closed'
     verify_timeout: float = 1.5          # s to wait for the grasp check
     brake_min_time: float = 0.2          # s in BRAKE before it may end

@@ -393,3 +393,51 @@ def test_blind_approach_finishes_toward_the_last_valid_rocket_state():
     gr.update(2.0, 'SEARCH', None)
     gr.update(2.1, 'TRACK', None)
     assert gr._last_rocket is None
+
+
+# ---------------------------------------------------------------- paced approach
+def _approach_setup():
+    gr = GraspReference(n_filter_tau=0.0, approach_time=1.0, blend_time=0.0)
+    r = rocket([0.0, 0.55, 0.45])
+    start = gr.update(0.0, 'TRACK', r)['pose']
+    gr.update(0.01, 'APPROACH', r, tcp_pose=start)
+    return gr, r, start
+
+
+def test_paced_approach_matches_the_timed_profile_when_the_arm_keeps_up():
+    gr, r, _ = _approach_setup()
+    for k in range(1, 50):
+        t = 0.01 + 0.02 * k
+        prev = gr._last_pose.copy()                       # the arm sits exactly on the last reference
+        out = gr.update(t, 'APPROACH', r, tcp_pose=prev)
+        d, ddot = standoff_profile('APPROACH', t - 0.01, D0, D0, 1.0)
+        assert np.isclose(out['standoff'], d) and gr.pace == 1.0
+
+
+def test_paced_approach_waits_for_a_stuck_arm():
+    """Arm stuck at the TRACK pose: the standoff stops shrinking once the lag reaches approach_lag_stop,
+    and the feedforward along n drops to zero, so the reference cannot run away (lab: aborts at 5.5 cm)."""
+    gr, r, start = _approach_setup()
+    for k in range(1, 200):
+        out = gr.update(0.01 + 0.01 * k, 'APPROACH', r, tcp_pose=start)
+        lag = np.linalg.norm(out['pose'][:3, 3] - start[:3, 3])
+        assert lag <= gr.approach_lag_stop + 0.005
+    assert out['standoff'] > D0 - gr.approach_lag_stop - 0.005 and gr.pace < 1e-3
+    v = out['twist'][:3] + np.cross(out['twist'][3:], out['pose'][:3, 3])
+    assert np.allclose(v, 0.0, atol=1e-4)
+    # the arm catches up: the approach resumes and finishes
+    for k in range(1, 300):
+        out = gr.update(2.0 + 0.01 * k, 'APPROACH', r, tcp_pose=gr._last_pose.copy())
+    assert np.isclose(out['standoff'], 0.0)
+
+
+def test_pace_rate_is_linear_between_the_limits():
+    gr, r, start = _approach_setup()
+    g = gr._last_pose.copy()
+    for lag, rate in ((0.0, 1.0), (0.02, 1.0), (0.03, 0.5), (0.04, 0.0), (0.1, 0.0)):
+        tcp = g.copy()
+        tcp[:3, 3] += [0.0, lag, 0.0]
+        assert np.isclose(gr.pace_rate(tcp), rate)
+    assert gr.pace_rate(None) == 1.0
+    with pytest.raises(ValueError):
+        GraspReference(approach_lag_ok=0.05, approach_lag_stop=0.04)

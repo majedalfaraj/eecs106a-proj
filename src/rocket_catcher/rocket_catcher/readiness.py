@@ -37,6 +37,9 @@ Arm lag during APPROACH (lab, 2026-12-04): the move-in reference runs at up to ~
 (0.15 m/s) ended every approach ~0.3 s in. Above blind_standoff, APPROACH therefore aborts on the rocket
 checks and reachable as before, but on the arm-tracking checks only past approach_position_error_abort /
 approach_orientation_error_abort, and never on relative_speed. ASSUMPTION: 6 cm and 25 deg.
+The next run still aborted every try at 5.2-5.8 cm, right after the standoff passed blind_standoff, where
+blind_position_error_abort was 5 cm (stricter than above it). It is now 6 cm like the approach limit, and
+the grasp reference paces the move-in so the arm stays within ~4 cm (grasp_reference.py, "Paced approach").
 """
 import math
 
@@ -72,7 +75,7 @@ class ReadinessMonitor:
                  relative_speed_max=0.10, measurement_age_max=0.25, measurement_age_relaxed=0.50,
                  detection_rate_min=0.80, fit_residual_max=0.01, rocket_speed_max=0.30,
                  hold_time=0.5, abort_factor=1.5, blind_standoff=0.08,
-                 blind_commit=True, blind_position_error_abort=0.05,
+                 blind_commit=True, blind_position_error_abort=0.06,
                  approach_position_error_abort=0.06, approach_orientation_error_abort=math.radians(25.0)):
         if abort_factor < 1.0:
             raise ValueError('abort_factor must be >= 1 (abort limit outside the pass threshold)')

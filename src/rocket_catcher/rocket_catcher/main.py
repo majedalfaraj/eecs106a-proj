@@ -132,7 +132,7 @@ class RocketCatcher(Node):
                                           measurement_age_max=args.age_max, detection_rate_min=args.detection_rate_min)
         self.fsm = CatcherFSM(FsmParams(blind_standoff=args.blind_standoff, max_retries=args.max_retries,
                                         search_min_detection=args.search_detection_min,
-                                        approach_timeout=args.approach_time + 2.0))
+                                        approach_timeout=2.0 * args.approach_time + 2.0))
         self.gripper = GripperModel(args.gripper_start, args.close_time, args.open_time)
         self.grasp_check = GraspCheck(unseen_result=args.unseen_result)
         self.slip_watch = SlipWatch()
@@ -509,7 +509,7 @@ class RocketCatcher(Node):
                         vals = ' '.join(f'{k}={r[k]:.3f}' for k in ('position_error', 'orientation_error',
                                         'relative_speed', 'measurement_age', 'detection_rate', 'rocket_speed'))
                         self.get_logger().warn(f'abort caused by {r.get("aborted_by")} | {vals} | '
-                                               f'standoff {self.ref["standoff"]:.3f}')
+                                               f'standoff {self.ref["standoff"]:.3f} pace {self.grasp_ref.pace:.2f}')
                     self.publish_state()
                     eta = None                      # drop the integrator / derivative history (lab 7 phase 2)
                     if dst == VERIFY and g_tcp is not None:
