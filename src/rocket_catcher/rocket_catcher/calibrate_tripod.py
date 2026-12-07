@@ -5,7 +5,7 @@ How: the wrist camera already gives the rocket in base_link (/rocket_pose, throu
 the lab 7 camera mount). The tripod's own perception node gives the same rocket in the tripod camera frame
 (/tripod/rocket_pose). While both see it, each tripod point is paired with the wrist track at the same
 stamp, and tripod.robust_fit finds the tripod pose. So: start bringup and `main` as usual and move the
-rocket around for ~10-20 s (left-right AND up-down) where both cameras see it. The log prints
+rocket around for a few seconds (left-right AND up-down) where both cameras see it. The log prints
 "TRIPOD CALIBRATED" with the error.
 
 Once calibrated:
@@ -41,7 +41,7 @@ class TripodCalibrator(Node):
         self.save_file = os.path.expanduser(self.declare_parameter(
             'save_file', '~/rocket_profiles/tripod_extrinsics.yaml').value)
         self.params = tp.CalibParams(
-            min_pairs=int(self.declare_parameter('min_pairs', 150).value),
+            min_pairs=int(self.declare_parameter('min_pairs', 60).value),
             min_spread=float(self.declare_parameter('min_spread', 0.05).value),
             rms_max=float(self.declare_parameter('rms_max', 0.02).value),
             check_max=float(self.declare_parameter('check_max', 0.03).value))

@@ -1,0 +1,10 @@
+# Pink rocket profile (the real rocket, default rocket_color). PLACEHOLDER range for pink foam, not measured:
+# if hsv_tuner saved ~/rocket_profiles/pink.yaml on the lab PC, bringup uses that file instead of this one.
+# To make the tuned range the default everywhere, copy that file over this one and rebuild.
+# OpenCV HSV: hue 0..179 (pink/magenta ~140-179), sat/val 0..255. rocket_h_min > rocket_h_max = wraps through 0.
+/**:
+  ros__parameters:
+    rocket_h_min: 145
+    rocket_h_max: 5
+    rocket_s_min: 70
+    rocket_v_min: 80

@@ -50,6 +50,22 @@ def test_robust_fit_waits_for_enough_pairs_and_spread():
     assert not res.ok and 'spread' in res.reason
 
 
+def test_robust_fit_ignores_another_pink_object_seen_by_the_tripod():
+    p_t, p_b = swing_points(noise=0.005)
+    p_t[::3] = [0.4, -0.2, 2.5]                    # a third of the tripod detections are a static pink thing
+    res = tp.robust_fit(p_t, p_b)
+    assert res.ok, res.reason
+    assert np.linalg.norm(res.t - T_TRUE) < 0.02
+
+
+def test_robust_fit_says_which_camera_is_wrong():
+    p_t, p_b = swing_points(noise=0.005)
+    rng = np.random.default_rng(3)
+    p_t[: int(0.7 * len(p_t))] = rng.uniform(-1, 1, (int(0.7 * len(p_t)), 3)) + [0, 0, 2]   # tripod sees junk
+    res = tp.robust_fit(p_t, p_b)
+    assert not res.ok and 'TRIPOD' in res.reason
+
+
 def test_robust_fit_refuses_a_bad_match():
     p_t, p_b = swing_points(noise=0.04)
     assert not tp.robust_fit(p_t, p_b).ok

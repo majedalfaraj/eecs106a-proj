@@ -5,7 +5,8 @@
 # same global shutdown-on-any-exit handler. Changes:
 #   * rgb_camera.color_profile is a launch argument (default = the lab 5 value 1920x1080x30; a lower
 #     profile such as 640x480x30 may make the colored point cloud cheaper and faster, untested here);
-#   * rocket_color picks config/rockets/<color>.yaml for the perception node's HSV range;
+#   * rocket_color (default pink, the real rocket) picks the HSV range: ~/rocket_profiles/<color>.yaml
+#     (what hsv_tuner saves on this PC) if it exists, else config/rockets/<color>.yaml;
 #   * use_fake_rocket:=true replaces the camera AND the perception node with fake_rocket.py
 #     (for arm tests without a camera; without the camera rs_launch would exit and, through the
 #     shutdown handler, take everything down);
@@ -52,6 +53,16 @@ def connected_serials():
         return []
 
 
+def profile_file(color, pkg_share):
+    """~/rocket_profiles/<color>.yaml (saved by hsv_tuner on this PC) if it exists, else the package's."""
+    paths = [os.path.expanduser(f'~/rocket_profiles/{color}.yaml'),
+             os.path.join(pkg_share, 'config', 'rockets', f'{color}.yaml')]
+    found = next((p for p in paths if os.path.isfile(p)), None)
+    if found is None:
+        raise RuntimeError(f'No rocket profile {color}.yaml in {paths}')
+    return found
+
+
 def camera_actions(context):
     """The RealSense include(s), the tripod perception and calibrate_tripod, with serial numbers when
     two cameras are used (OpaqueFunction: the serials are only known when the launch runs)."""
@@ -89,6 +100,11 @@ def camera_actions(context):
         wrist_args['serial_no'] = '_' + wrist_serial      # leading _ keeps it a string (realsense-ros docs)
     actions.append(GroupAction([IncludeLaunchDescription(PythonLaunchDescriptionSource(rs_launch),
                                                          launch_arguments=wrist_args.items())], scoped=True))
+    # Wrist perception node (rocket instead of cube / tape), HSV range from the rocket profile
+    wrist_profile = profile_file(arg('rocket_color'), pkg_share)
+    actions.append(LogInfo(msg=f'Rocket colour profile: {wrist_profile}'))
+    actions.append(Node(package='rocket_catcher', executable='process_pointcloud', name='process_pointcloud',
+                        output='screen', parameters=[wrist_profile]))
     if not tripod:
         return actions
 
@@ -97,12 +113,7 @@ def camera_actions(context):
         'camera_namespace': 'tripod', 'camera_name': 'tripod', 'serial_no': '_' + tripod_serial,
         'pointcloud.enable': 'true', 'rgb_camera.color_profile': profile,
         'depth_module.depth_profile': profile}.items())], scoped=True))
-    tripod_color = arg('tripod_color') or arg('rocket_color')
-    profiles = [os.path.expanduser(f'~/rocket_profiles/{tripod_color}.yaml'),
-                os.path.join(pkg_share, 'config', 'rockets', tripod_color + '.yaml')]
-    tripod_profile_file = next((p for p in profiles if os.path.isfile(p)), None)
-    if tripod_profile_file is None:
-        raise RuntimeError(f'No rocket profile for the tripod: {profiles}')
+    tripod_profile_file = profile_file(arg('tripod_color') or arg('rocket_color'), pkg_share)
     # In the tripod camera's optical frame: x right, y down, z forward (depth). ASSUMPTION: a box wide
     # enough for the tripod 1-2.5 m from the rocket; narrow it if other pink things are detected.
     actions.append(Node(
@@ -110,7 +121,10 @@ def camera_actions(context):
         parameters=[tripod_profile_file,
                     {'cloud_topic': '/tripod/tripod/depth/color/points', 'topic_prefix': '/tripod',
                      'target_frame': '', 'min_x': -1.5, 'max_x': 1.5, 'min_y': -1.5, 'max_y': 1.5,
-                     'min_z': 0.3, 'max_z': 3.0}]))
+                     'min_z': 0.3, 'max_z': 3.0,
+                     # /tripod/detection_image: what the tripod thinks is the rocket, drawn on its picture
+                     'debug_image': True, 'image_topic': '/tripod/tripod/color/image_raw',
+                     'camera_info_topic': '/tripod/tripod/color/camera_info'}]))
     actions.append(Node(package='rocket_catcher', executable='calibrate_tripod', name='calibrate_tripod',
                         output='screen'))
     return actions
@@ -134,8 +148,8 @@ def generate_launch_description():
         DeclareLaunchArgument("launch_rviz", default_value="true"),
         DeclareLaunchArgument("color_profile", default_value="1920x1080x30",
                               description="RealSense rgb_camera.color_profile (lab 5 value; lower may be faster)"),
-        DeclareLaunchArgument("rocket_color", default_value="orange",
-                              description="loads config/rockets/<rocket_color>.yaml into process_pointcloud"),
+        DeclareLaunchArgument("rocket_color", default_value="pink",
+                              description="rocket profile: ~/rocket_profiles/<rocket_color>.yaml, else config/rockets/"),
         DeclareLaunchArgument("use_fake_rocket", default_value="false",
                               description="true: no camera / perception, fake_rocket publishes /rocket_pose"),
         DeclareLaunchArgument("fake_pattern", default_value="still", description="still | sway | circle"),
@@ -161,18 +175,7 @@ def generate_launch_description():
     # RealSense camera(s) + tripod nodes: camera_actions() above (same include as lab 5 for the wrist)
     cameras = OpaqueFunction(function=camera_actions)
 
-    # Perception node (rocket instead of cube / tape)
-    perception_node = Node(
-        package='rocket_catcher',
-        executable='process_pointcloud',
-        name='process_pointcloud',
-        output='screen',
-        # <pkg_share>/config/rockets/<rocket_color>.yaml. A list of text + substitutions is concatenated
-        # into one parameter-file path by launch_ros on every Humble release. (A nested list inside
-        # PathJoinSubstitution only works from launch 1.0.9, June 2025; older Humble installs raise TypeError.)
-        parameters=[[os.path.join(pkg_share, 'config', 'rockets', ''), rocket_color, '.yaml']],
-        condition=UnlessCondition(use_fake_rocket),
-    )
+    # Perception node(s): in camera_actions() (the profile path is only known when the launch runs)
 
     # Fake rocket instead of camera + perception
     fake_rocket_node = Node(
@@ -242,7 +245,6 @@ def generate_launch_description():
 
         # Actions
         cameras,
-        perception_node,
         fake_rocket_node,
         static_tf_node,
         moveit_launch,

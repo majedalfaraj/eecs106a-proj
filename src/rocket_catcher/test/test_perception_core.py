@@ -174,3 +174,10 @@ def test_fake_patterns():
         assert np.isclose(np.linalg.norm(p - c), 0.08) and np.isclose(p[2], c[2])
     with pytest.raises(ValueError):
         pc.fake_rocket_position('jerky', 0.0, c)
+
+
+def test_project_points_pinhole():
+    K = [[600.0, 0, 320.0], [0, 600.0, 240.0], [0, 0, 1]]
+    uv, front = pc.project_points([[0, 0, 1.0], [0.1, -0.05, 2.0], [0, 0, -1.0]], K)
+    assert front.tolist() == [True, True, False]
+    assert np.allclose(uv[0], [320, 240]) and np.allclose(uv[1], [350, 225])

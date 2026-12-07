@@ -11,7 +11,8 @@ R and t follow from least squares.
 1. Calibration (calibrate_tripod node): pair each tripod detection with the wrist track interpolated at the
    tripod stamp (interpolate_track), fit (R, t) (fit_rigid: the SVD solution of the orthogonal Procrustes
    problem, ASSUMPTION: not course material, the course has rotations and least squares but not this
-   solution), drop the worst pairs and fit again (robust_fit), and accept only a well-spread, accurate fit.
+   solution) inside RANSAC so wrong detections are left out (robust_fit), and accept only a well-spread,
+   accurate fit.
 2. Approach fallback (main.py): TripodFallback learns the offset b between the two cameras while hovering
    (TRACK), freezes it when the arm goes in, and in APPROACH / CLAMP feeds tripod points + b only when the
    wrist camera has lost the rocket (newest wrist point older than `after`). Everywhere else the tripod is
@@ -67,14 +68,17 @@ def spread(points):
 
 @dataclass
 class CalibParams:
-    min_pairs: int = 150           # pairs needed before a fit is accepted (~8 s with both cameras at 20 Hz):
-                                   # the fit's error shrinks with more pairs (simulated: 1 cm point noise gives
-                                   # ~1.7 cm pose error from 60 pairs, ~0.7 cm from 150)
+    min_pairs: int = 60            # pairs needed before a fit is accepted (~3-4 s of normal tracking with both
+                                   # cameras seeing the rocket). Simulated: 1 cm point noise gives ~1.7 cm pose
+                                   # error from 60 pairs (0.7 cm from 150); main's offset b removes most of that
+                                   # near the grab, so short wins (Majed: no long calibration)
     min_spread: float = 0.05       # m, the 2nd principal spread must be this big: points along one line
                                    # leave the rotation about that line unknown (ASSUMPTION: starting value)
-    rms_max: float = 0.02          # m, RMS distance per pair after the fit (point noise of both cameras plus
-                                   # timing); above it the cameras do not agree (wrong detections, fast motion)
-    keep_fraction: float = 0.8     # robust_fit keeps the best 80% of the pairs for the final fit
+    rms_max: float = 0.02          # m, RMS distance per inlier pair after the fit (point noise of both cameras
+                                   # plus timing); above it the cameras do not agree
+    inlier_dist: float = 0.04      # m, a pair within this of the fit is an inlier (RANSAC)
+    inlier_fraction_min: float = 0.5   # at least this share of the pairs must agree with the fit
+    iterations: int = 300          # RANSAC tries
     check_window: int = 40         # pairs used to check a running calibration
     check_max: float = 0.03        # m, median error of the last check_window pairs above this = tripod moved
 
@@ -90,27 +94,63 @@ class CalibResult:
     spread: tuple = (0.0, 0.0, 0.0)
 
 
-def robust_fit(p_t, p_b, params=CalibParams()):
-    """Fit, drop the worst (1 - keep_fraction) of the pairs (wrong detections, timing errors), fit again,
-    then check the number of pairs, their spread and the RMS error."""
+def _spread_text(sp):
+    return f'{sp[0]:.2f} x {sp[1]:.2f} x {sp[2]:.2f} m'
+
+
+def robust_fit(p_t, p_b, params=CalibParams(), seed=0):
+    """RANSAC (ASSUMPTION: not course material): fit (R, t) to many random triples of pairs, keep the one
+    most pairs agree with (within inlier_dist), refit on those inliers. Wrong detections (another pink
+    thing, a half-seen rocket, a stale arm pose) are left out instead of being averaged in. Then check the
+    number of pairs, the spread and the inliers' RMS error."""
     p_t = np.asarray(p_t, dtype=float)
     p_b = np.asarray(p_b, dtype=float)
     n = len(p_t)
     if n < params.min_pairs:
         return CalibResult(False, f'{n}/{params.min_pairs} pairs: keep moving the rocket where both cameras see it')
-    sp = tuple(float(s) for s in spread(p_b))
+    rng = np.random.default_rng(seed)
+    best = None
+    for _ in range(params.iterations):
+        idx = rng.choice(n, 3, replace=False)
+        a, b, c = p_b[idx]
+        if np.linalg.norm(np.cross(b - a, c - a)) < 0.002:        # nearly on one line: no rotation from it
+            continue
+        R, t = fit_rigid(p_t[idx], p_b[idx])
+        inl = residuals(R, t, p_t, p_b) < params.inlier_dist
+        if best is None or inl.sum() > best.sum():
+            best = inl
+    if best is None or best.sum() < 3:
+        return CalibResult(False, 'points all on one line (no spread): move the rocket left-right AND up-down')
+    inl = best
+    for _ in range(2):                                            # refit on the inliers, twice
+        R, t = fit_rigid(p_t[inl], p_b[inl])
+        new = residuals(R, t, p_t, p_b) < params.inlier_dist
+        if new.sum() < 3:
+            break
+        inl = new
+    R, t = fit_rigid(p_t[inl], p_b[inl])
+    frac = inl.mean()
+    sp = tuple(float(s) for s in spread(p_b[inl]))
+    rms = float(np.sqrt(np.mean(residuals(R, t, p_t[inl], p_b[inl]) ** 2)))
+    if frac < params.inlier_fraction_min:
+        # a rigid move keeps distances, so both cameras' points should spread the same: whichever spreads
+        # much more is detecting other things too
+        sw, st = spread(p_b), spread(p_t)
+        who = ('the TRIPOD seems to detect other things too (check its colour profile / other pink objects)'
+               if st[0] > 1.5 * sw[0] else
+               'the WRIST camera seems to detect other things too' if sw[0] > 1.5 * st[0] else
+               'check both cameras see the same rocket, and that RViz shows the arm where it really is')
+        return CalibResult(False, f'only {100 * frac:.0f}% of {n} pairs agree (wrist points spread '
+                                  f'{_spread_text(sw)}, tripod {_spread_text(st)}): {who}', R, t, rms, int(inl.sum()), sp)
     if sp[1] < params.min_spread:
         return CalibResult(False, f'points too close together (spread {sp[0]:.2f} x {sp[1]:.2f} m, need '
                                   f'{params.min_spread:.2f} m both ways): move the rocket left-right AND up-down',
-                           spread=sp)
-    R, t = fit_rigid(p_t, p_b)
-    keep = np.argsort(residuals(R, t, p_t, p_b))[:max(3, int(params.keep_fraction * n))]
-    R, t = fit_rigid(p_t[keep], p_b[keep])
-    rms = float(np.sqrt(np.mean(residuals(R, t, p_t[keep], p_b[keep]) ** 2)))
+                           R, t, rms, int(inl.sum()), sp)
     if rms > params.rms_max:
         return CalibResult(False, f'error {100 * rms:.1f} cm > {100 * params.rms_max:.1f} cm: move the rocket '
-                                  'slower, or check both cameras see the same rocket', R, t, rms, len(keep), sp)
-    return CalibResult(True, f'error {100 * rms:.1f} cm from {len(keep)} pairs', R, t, rms, len(keep), sp)
+                                  'slower', R, t, rms, int(inl.sum()), sp)
+    return CalibResult(True, f'error {100 * rms:.1f} cm from {int(inl.sum())} of {n} pairs', R, t, rms,
+                       int(inl.sum()), sp)
 
 
 def still_valid(R, t, p_t, p_b, params=CalibParams()):
