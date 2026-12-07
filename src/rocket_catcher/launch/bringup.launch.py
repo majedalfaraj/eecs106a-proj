@@ -23,7 +23,7 @@
 # main.py is NOT launched here: run it in its own terminal (`ros2 run rocket_catcher main ...`), like lab 7.
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, IncludeLaunchDescription, RegisterEventHandler, EmitEvent,
-                            OpaqueFunction, LogInfo)
+                            OpaqueFunction, LogInfo, GroupAction)
 from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.event_handlers import OnProcessExit
@@ -78,20 +78,25 @@ def camera_actions(context):
             wrist_serial = others[0]
         actions.append(LogInfo(msg=f'Cameras: wrist {wrist_serial}, tripod {tripod_serial}'))
 
+    # Each rs_launch include sits in its own scoped GroupAction. rs_launch reads its arguments in an
+    # OpaqueFunction that runs later, and without the scope the tripod include's arguments (namespace,
+    # name, serial) leaked into the wrist one: both nodes opened the tripod camera and the wrist topics
+    # never appeared (lab, 2026-12-07). realsense-ros's rs_multi_camera_launch.py scopes them the same way.
     # Wrist camera: same include as lab 5 (default namespace /camera/camera), plus the serial when given.
-    wrist_args = {'pointcloud.enable': 'true', 'rgb_camera.color_profile': arg('color_profile')}
+    wrist_args = {'camera_namespace': 'camera', 'camera_name': 'camera',
+                  'pointcloud.enable': 'true', 'rgb_camera.color_profile': arg('color_profile')}
     if wrist_serial:
         wrist_args['serial_no'] = '_' + wrist_serial      # leading _ keeps it a string (realsense-ros docs)
-    actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(rs_launch),
-                                            launch_arguments=wrist_args.items()))
+    actions.append(GroupAction([IncludeLaunchDescription(PythonLaunchDescriptionSource(rs_launch),
+                                                         launch_arguments=wrist_args.items())], scoped=True))
     if not tripod:
         return actions
 
     profile = arg('tripod_profile')
-    actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(rs_launch), launch_arguments={
+    actions.append(GroupAction([IncludeLaunchDescription(PythonLaunchDescriptionSource(rs_launch), launch_arguments={
         'camera_namespace': 'tripod', 'camera_name': 'tripod', 'serial_no': '_' + tripod_serial,
         'pointcloud.enable': 'true', 'rgb_camera.color_profile': profile,
-        'depth_module.depth_profile': profile}.items()))
+        'depth_module.depth_profile': profile}.items())], scoped=True))
     tripod_color = arg('tripod_color') or arg('rocket_color')
     profiles = [os.path.expanduser(f'~/rocket_profiles/{tripod_color}.yaml'),
                 os.path.join(pkg_share, 'config', 'rockets', tripod_color + '.yaml')]
