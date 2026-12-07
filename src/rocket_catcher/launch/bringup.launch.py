@@ -11,18 +11,105 @@
 #     shutdown handler, take everything down);
 #   * the lab 5 ik_planner node and lab 7 aruco include are not used here;
 #   * catcher_rviz:=true opens RViz with config/catcher.rviz (robot, base_link + grasp_tcp, rocket points
-#     and markers, /rocket_pose, /catcher/goal) instead of MoveIt's RViz. Default false = the lab RViz.
+#     and markers, /rocket_pose, /catcher/goal) instead of MoveIt's RViz. Default false = the lab RViz;
+#   * tripod:=true adds the tripod camera: a second RealSense (namespace and name 'tripod'), a second
+#     process_pointcloud (tripod_perception, outputs /tripod/..., in the tripod camera's own frame) and
+#     calibrate_tripod, which finds the tripod's pose from the rocket itself (see calibrate_tripod.py).
+#     With two cameras plugged in, each RealSense node must get its camera's serial number or both may
+#     open the same one. No serial is written in this file (the lab PCs change): pass
+#     tripod_serial:=<number on the tripod camera's sticker> or `export TRIPOD_SERIAL=<number>` once in
+#     the shell; the wrist camera is then the other connected camera (found with rs-enumerate-devices or
+#     pyrealsense2), or pass wrist_serial:=<number> as well.
 # main.py is NOT launched here: run it in its own terminal (`ros2 run rocket_catcher main ...`), like lab 7.
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, RegisterEventHandler, EmitEvent
+from launch.actions import (DeclareLaunchArgument, IncludeLaunchDescription, RegisterEventHandler, EmitEvent,
+                            OpaqueFunction, LogInfo)
 from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.event_handlers import OnProcessExit
 from launch.events import Shutdown
-from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch.substitutions import LaunchConfiguration, PythonExpression, EnvironmentVariable
 from launch_ros.actions import Node
 from ament_index_python.packages import get_package_share_directory
 import os
+import re
+import subprocess
+
+
+def connected_serials():
+    """Serial numbers of the connected RealSense cameras ([] if they cannot be listed)."""
+    try:
+        out = subprocess.run(['rs-enumerate-devices', '-s'], capture_output=True, text=True, timeout=10).stdout
+        found = re.findall(r'\b(\d{9,14})\b', out)
+        if found:
+            return list(dict.fromkeys(found))
+    except Exception:
+        pass
+    try:
+        import pyrealsense2 as rs
+        return [d.get_info(rs.camera_info.serial_number) for d in rs.context().query_devices()]
+    except Exception:
+        return []
+
+
+def camera_actions(context):
+    """The RealSense include(s), the tripod perception and calibrate_tripod, with serial numbers when
+    two cameras are used (OpaqueFunction: the serials are only known when the launch runs)."""
+    def arg(name):
+        return LaunchConfiguration(name).perform(context).strip()
+
+    if arg('use_fake_rocket') == 'true':
+        return []
+    pkg_share = get_package_share_directory('rocket_catcher')
+    rs_launch = os.path.join(get_package_share_directory('realsense2_camera'), 'launch', 'rs_launch.py')
+    tripod = arg('tripod') == 'true'
+    wrist_serial, tripod_serial = arg('wrist_serial').lstrip('_'), arg('tripod_serial').lstrip('_')
+    actions = []
+    if tripod:
+        if not tripod_serial:
+            raise RuntimeError(
+                f'tripod:=true needs the tripod camera serial. Connected cameras: {connected_serials() or "unknown"}. '
+                'Pass tripod_serial:=<the one on the tripod camera sticker> (or export TRIPOD_SERIAL=<it>).')
+        if not wrist_serial:
+            others = [s for s in connected_serials() if s != tripod_serial]
+            if len(others) != 1:
+                raise RuntimeError(f'Could not tell which camera is the wrist one (connected besides the tripod: '
+                                   f'{others or "none found"}). Pass wrist_serial:=<number> as well.')
+            wrist_serial = others[0]
+        actions.append(LogInfo(msg=f'Cameras: wrist {wrist_serial}, tripod {tripod_serial}'))
+
+    # Wrist camera: same include as lab 5 (default namespace /camera/camera), plus the serial when given.
+    wrist_args = {'pointcloud.enable': 'true', 'rgb_camera.color_profile': arg('color_profile')}
+    if wrist_serial:
+        wrist_args['serial_no'] = '_' + wrist_serial      # leading _ keeps it a string (realsense-ros docs)
+    actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(rs_launch),
+                                            launch_arguments=wrist_args.items()))
+    if not tripod:
+        return actions
+
+    profile = arg('tripod_profile')
+    actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(rs_launch), launch_arguments={
+        'camera_namespace': 'tripod', 'camera_name': 'tripod', 'serial_no': '_' + tripod_serial,
+        'pointcloud.enable': 'true', 'rgb_camera.color_profile': profile,
+        'depth_module.depth_profile': profile}.items()))
+    tripod_color = arg('tripod_color') or arg('rocket_color')
+    profiles = [os.path.expanduser(f'~/rocket_profiles/{tripod_color}.yaml'),
+                os.path.join(pkg_share, 'config', 'rockets', tripod_color + '.yaml')]
+    tripod_profile_file = next((p for p in profiles if os.path.isfile(p)), None)
+    if tripod_profile_file is None:
+        raise RuntimeError(f'No rocket profile for the tripod: {profiles}')
+    # In the tripod camera's optical frame: x right, y down, z forward (depth). ASSUMPTION: a box wide
+    # enough for the tripod 1-2.5 m from the rocket; narrow it if other pink things are detected.
+    actions.append(Node(
+        package='rocket_catcher', executable='process_pointcloud', name='tripod_perception', output='screen',
+        parameters=[tripod_profile_file,
+                    {'cloud_topic': '/tripod/tripod/depth/color/points', 'topic_prefix': '/tripod',
+                     'target_frame': '', 'min_x': -1.5, 'max_x': 1.5, 'min_y': -1.5, 'max_y': 1.5,
+                     'min_z': 0.3, 'max_z': 3.0}]))
+    actions.append(Node(package='rocket_catcher', executable='calibrate_tripod', name='calibrate_tripod',
+                        output='screen'))
+    return actions
+
 
 def generate_launch_description():
     # -------------------------
@@ -49,6 +136,16 @@ def generate_launch_description():
         DeclareLaunchArgument("fake_pattern", default_value="still", description="still | sway | circle"),
         DeclareLaunchArgument("catcher_rviz", default_value="false",
                               description="true: RViz with config/catcher.rviz; false: MoveIt's RViz (as in the labs)"),
+        DeclareLaunchArgument("tripod", default_value="false",
+                              description="true: also start the tripod camera, its perception and calibrate_tripod"),
+        DeclareLaunchArgument("tripod_serial", default_value=EnvironmentVariable("TRIPOD_SERIAL", default_value=""),
+                              description="serial number of the tripod camera (default: $TRIPOD_SERIAL)"),
+        DeclareLaunchArgument("wrist_serial", default_value=EnvironmentVariable("WRIST_SERIAL", default_value=""),
+                              description="serial of the wrist camera (default: $WRIST_SERIAL, else the other camera)"),
+        DeclareLaunchArgument("tripod_profile", default_value="848x480x30",
+                              description="tripod color and depth profile (D435i native depth resolution)"),
+        DeclareLaunchArgument("tripod_color", default_value="",
+                              description="rocket profile for the tripod camera (default: rocket_color)"),
     ]
 
     pkg_share = get_package_share_directory('rocket_catcher')
@@ -56,21 +153,8 @@ def generate_launch_description():
     # -------------------------
     # Includes & Nodes
     # -------------------------
-    # RealSense (include rs_launch.py)
-    realsense_launch = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            os.path.join(
-                get_package_share_directory('realsense2_camera'),
-                'launch',
-                'rs_launch.py'
-            )
-        ),
-        launch_arguments={
-            'pointcloud.enable': 'true',
-            'rgb_camera.color_profile': color_profile,
-        }.items(),
-        condition=UnlessCondition(use_fake_rocket),
-    )
+    # RealSense camera(s) + tripod nodes: camera_actions() above (same include as lab 5 for the wrist)
+    cameras = OpaqueFunction(function=camera_actions)
 
     # Perception node (rocket instead of cube / tape)
     perception_node = Node(
@@ -152,7 +236,7 @@ def generate_launch_description():
     return LaunchDescription(declared_args + [
 
         # Actions
-        realsense_launch,
+        cameras,
         perception_node,
         fake_rocket_node,
         static_tf_node,

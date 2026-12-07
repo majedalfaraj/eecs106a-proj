@@ -57,8 +57,9 @@ from .grasp_reference import GraspReference, FOLLOW_MODES, SEARCH_MODES, in_work
 from .catcher_config import apply_config
 from .readiness import ReadinessMonitor, tcp_point_velocity
 from .fsm import (CatcherFSM, FsmInputs, FsmParams, GripperModel, GraspCheck, SlipWatch, make_jaw_region,
-                  parse_command, STOP, TRACK, APPROACH, VERIFY, BRAKE, HOLD, CMD_STOP)
+                  parse_command, STOP, TRACK, APPROACH, CLAMP, VERIFY, BRAKE, HOLD, CMD_STOP)
 from . import perception_core as pcore
+from .tripod import TripodFallback, FallbackParams
 
 # How far below wrist_3_link the fingertips are (lab5/src/planning/planning/main.py). Measure this on your gripper!
 GRIPPER_LENGTH = 0.14
@@ -105,6 +106,12 @@ class RocketCatcher(Node):
         self.create_subscription(Vector3Stamped, '/rocket_axis', self.axis_callback, 10)
         # every processed frame, empty on a miss: the denominator of the detection rate
         self.create_subscription(PointCloud2, '/rocket_points', self.frame_callback, 10)
+        # tripod camera (bringup tripod:=true): its rocket point in base_link from calibrate_tripod, used only
+        # in APPROACH / CLAMP when the wrist camera has lost the rocket (tripod.TripodFallback)
+        self.tripod = TripodFallback(FallbackParams(after=args.tripod_after, offset_max=args.tripod_offset_max))
+        if args.tripod:
+            self.create_subscription(PointStamped, '/tripod/rocket_pose_base', self.tripod_callback, 10)
+        self._tripod_seen = False
         self.create_subscription(Empty, '/catcher/stop', lambda _: self.commands.append(CMD_STOP), 10)
         self.create_subscription(String, '/catcher/command', lambda m: self.commands.append(m.data), 10)
         self.state_pub = self.create_publisher(String, '/catcher/state', 10)
@@ -205,6 +212,20 @@ class RocketCatcher(Node):
         axis = self.last_axis[1] if (self.last_axis is not None and abs(self.last_axis[0] - t_stamp) < 1e-6) else None
         self.estimator.add_measurement(t, p, axis)
         self.measurements.append((t, p))
+        self.tripod.add_wrist(t, p)
+
+    def tripod_callback(self, msg):
+        """Tripod point (base_link): only fed to the estimator in APPROACH / CLAMP when the wrist lost it."""
+        self._callbacks_run += 1
+        if not self._tripod_seen:
+            self._tripod_seen = True
+            self.get_logger().info('Tripod camera calibrated and seen: it backs up the wrist camera on the approach')
+        t = rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
+        if self._use_arrival:
+            t = self.get_clock().now().nanoseconds * 1e-9
+        p = self.tripod.add_tripod(t, [msg.point.x, msg.point.y, msg.point.z], self.fsm.state)
+        if p is not None:
+            self.estimator.add_measurement(t, p, None)
 
     # ------------------------------------------------------------------ lab 7 helpers (unchanged)
     def quaternion_to_rotation_matrix(self, x, y, z, w):
@@ -406,14 +427,18 @@ class RocketCatcher(Node):
         if path is None:
             self.get_logger().error(f'No rocket profile {color}.yaml in {dirs}')
             return
-        for line in pcore.param_set_commands(pcore.load_rocket_params(path)):
-            try:
-                result = subprocess.run(line.split(), capture_output=True, text=True, timeout=10)
-                if result.returncode != 0:
-                    self.get_logger().warn(f'{line}: {result.stderr.strip()}')
-            except Exception as e:
-                self.get_logger().warn(f'{line}: {e}')
-        self.get_logger().info(f'Pushed rocket profile {path} to /process_pointcloud')
+        nodes = ['/process_pointcloud'] + (['/tripod_perception'] if self.args.tripod else [])
+        for node in nodes:
+            for line in pcore.param_set_commands(pcore.load_rocket_params(path), node=node):
+                try:
+                    result = subprocess.run(line.split(), capture_output=True, text=True, timeout=10)
+                    if result.returncode != 0:
+                        self.get_logger().warn(f'{line}: {(result.stderr or result.stdout).strip()}')
+                        if node == '/tripod_perception':
+                            break           # tripod not running (bringup without tripod:=true)
+                except Exception as e:
+                    self.get_logger().warn(f'{line}: {e}')
+        self.get_logger().info(f'Pushed rocket profile {path} to {" and ".join(nodes)}')
 
     def set_speed_slider(self, fraction):
         """--speed_slider: set the pendant speed slider through the UR driver (same subprocess style as
@@ -578,6 +603,11 @@ class RocketCatcher(Node):
                         self.get_logger().warn(f'abort caused by {r.get("aborted_by")} | {vals} | '
                                                f'standoff {self.ref["standoff"]:.3f} pace {self.grasp_ref.pace:.2f}')
                     self.publish_state()
+                    self.tripod.set_mode(dst, src)
+                    if dst == APPROACH and self.args.tripod and self._tripod_seen:
+                        self.get_logger().info(f'Tripod: {self.tripod.note}')
+                    if src in (APPROACH, CLAMP) and dst not in (APPROACH, CLAMP) and self.tripod.used:
+                        self.get_logger().info(f'Tripod filled in {self.tripod.used} points on that approach')
                     if not (src in FOLLOW_MODES and dst in FOLLOW_MODES):
                         eta = None                  # drop the PID history (lab 7 phase 2), but keep it from
                                                     # TRACK into APPROACH / CLAMP / VERIFY: same moving target
@@ -770,6 +800,14 @@ def make_parser():
                              'detections move in steps and the arm shook without it')
     parser.add_argument('--speed_slider', type=float, default=None,
                         help='set the pendant speed slider to this fraction (0-1] at startup; default: leave it')
+    parser.add_argument('--tripod', type=int, default=1, choices=[0, 1],
+                        help='1: use the tripod camera (bringup tripod:=true) when the wrist camera loses the rocket '
+                             'during APPROACH / CLAMP; 0: wrist camera only. No effect without the tripod running')
+    parser.add_argument('--tripod_after', type=float, default=0.15,
+                        help='s, the tripod fills in only when the newest wrist point is older than this')
+    parser.add_argument('--tripod_offset_max', type=float, default=0.05,
+                        help='m, wrist-vs-tripod offset (learned while hovering) above which the tripod is not '
+                             'used for that try (bad calibration)')
     parser.add_argument('--Kp', type=float, default=7.0, help='lab 7 Kp')
     parser.add_argument('--Kd', type=float, default=None, help='lab 7 Kd (default 2 * 0.1)')
     parser.add_argument('--Ki', type=float, default=None, help='lab 7 Ki (default 1 / 0.1)')

@@ -13,7 +13,12 @@
 #     because the camera moves with the arm while it tracks (ASSUMPTION: worth it; set false to get
 #     exactly the lab's Time() lookup);
 #   * outputs: /rocket_pose (centroid), /rocket_top (top end), /rocket_axis (PCA axis, only when the
-#     cloud is elongated), /rocket_points (inliers) and /rocket_markers + /filter_planes.
+#     cloud is elongated), /rocket_points (inliers) and /rocket_markers + /filter_planes;
+#   * tripod camera (bringup tripod:=true runs a second copy): cloud_topic picks the camera, topic_prefix
+#     puts the outputs under /tripod/..., and target_frame:='' keeps everything in the camera's own frame
+#     (no TF needed; calibrate_tripod moves it to base_link). In that frame the box min_*/max_* is in the
+#     camera's optical axes (x right, y down, z forward) and /rocket_top and /rocket_axis are not meaningful
+#     ("up" is base_link z): only the centroid /tripod/rocket_pose is used.
 import rclpy
 from rclpy.node import Node
 from rclpy.parameter import Parameter
@@ -41,7 +46,9 @@ BOOL_PARAMS = ('tf_at_stamp',)
 class RealSensePCSubscriber(Node):
     def __init__(self):
         super().__init__('realsense_pc_subscriber')
-        self.target_frame = self.declare_parameter('target_frame', 'base_link').value
+        self.target_frame = self.declare_parameter('target_frame', 'base_link').value   # '' = the cloud's frame
+        cloud_topic = self.declare_parameter('cloud_topic', '/camera/camera/depth/color/points').value
+        prefix = self.declare_parameter('topic_prefix', '').value.rstrip('/')    # '/tripod' for the tripod camera
 
         # Workspace box in base_link where the rocket can be (lab 5 had max_y / min_z / max_z).
         # PLACEHOLDER values: set them from the real table layout, watch /filter_planes in RViz.
@@ -67,7 +74,7 @@ class RealSensePCSubscriber(Node):
         self.tf_at_stamp = bool(self.declare_parameter('tf_at_stamp', True).value)
         self.add_on_set_parameters_callback(self._on_parameter_update)
 
-        self.bounds_pub = self.create_publisher(MarkerArray, '/filter_planes', 1)
+        self.bounds_pub = self.create_publisher(MarkerArray, prefix + '/filter_planes', 1)
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -75,17 +82,17 @@ class RealSensePCSubscriber(Node):
         # Subscribers
         self.pc_sub = self.create_subscription(
             PointCloud2,
-            '/camera/camera/depth/color/points',
+            cloud_topic,
             self.pointcloud_callback,
             1       # lab 5 had 10: slower than the camera, a queue of 10 adds up to 10 frames of lag
         )
 
         # Publishers
-        self.rocket_pose_pub = self.create_publisher(PointStamped, '/rocket_pose', 1)
-        self.rocket_top_pub = self.create_publisher(PointStamped, '/rocket_top', 1)
-        self.rocket_axis_pub = self.create_publisher(Vector3Stamped, '/rocket_axis', 1)
-        self.rocket_points_pub = self.create_publisher(PointCloud2, '/rocket_points', 1)
-        self.marker_pub = self.create_publisher(MarkerArray, '/rocket_markers', 1)
+        self.rocket_pose_pub = self.create_publisher(PointStamped, prefix + '/rocket_pose', 1)
+        self.rocket_top_pub = self.create_publisher(PointStamped, prefix + '/rocket_top', 1)
+        self.rocket_axis_pub = self.create_publisher(Vector3Stamped, prefix + '/rocket_axis', 1)
+        self.rocket_points_pub = self.create_publisher(PointCloud2, prefix + '/rocket_points', 1)
+        self.marker_pub = self.create_publisher(MarkerArray, prefix + '/rocket_markers', 1)
 
         self.get_logger().info("Subscribed to PointCloud2 topic and marker publisher ready")
 
@@ -101,18 +108,20 @@ class RealSensePCSubscriber(Node):
 
     def pointcloud_callback(self, msg: PointCloud2):
         source_frame = msg.header.frame_id
-        try:
-            tf = self.lookup(source_frame, msg.header.stamp)
-        except TransformException as ex:
-            self.get_logger().warn(f'Could not transform {source_frame} to {self.target_frame}: {ex}',
-                                   throttle_duration_sec=2.0)
-            return
-        tr, rot = tf.transform.translation, tf.transform.rotation
         g_base_cam = np.eye(4)
-        g_base_cam[:3, :3] = quat_to_rot(rot.x, rot.y, rot.z, rot.w)
-        g_base_cam[:3, 3] = [tr.x, tr.y, tr.z]
+        if self.target_frame:
+            try:
+                tf = self.lookup(source_frame, msg.header.stamp)
+            except TransformException as ex:
+                self.get_logger().warn(f'Could not transform {source_frame} to {self.target_frame}: {ex}',
+                                       throttle_duration_sec=2.0)
+                return
+            tr, rot = tf.transform.translation, tf.transform.rotation
+            g_base_cam[:3, :3] = quat_to_rot(rot.x, rot.y, rot.z, rot.w)
+            g_base_cam[:3, 3] = [tr.x, tr.y, tr.z]
 
-        header = Header(stamp=msg.header.stamp, frame_id=self.target_frame)   # everything we publish is in base_link
+        # everything we publish is in target_frame (base_link), or in the cloud's frame when target_frame is ''
+        header = Header(stamp=msg.header.stamp, frame_id=self.target_frame or source_frame)
         self.publish_filter_planes(header)
 
         points_cam, hsv = self.points_and_colors(msg)
