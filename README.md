@@ -143,65 +143,8 @@ Ctrl-C also stops. Never stop `main` with Ctrl-Z or `kill -9`: `forward_velocity
 
 ## Calibrate the second RealSense
 
-Use [`tools/calibrate_table_camera.py`](tools/calibrate_table_camera.py) to measure the pose of the upward-looking table camera in `base_link`.
-
-### Set up the cameras and board
-
-1. On the lab workstation, bring up the robot driver and wrist TF as described in [Run](#run). Leave the catcher stopped and the arm stationary. If the cameras are already streaming, use those streams. To start both through the project bringup, run the following command with the serial from the table camera in place of `TABLE_CAMERA_SERIAL`.
-
-   ```bash
-   source install/setup.bash
-   ros2 launch rocket_catcher bringup.launch.py tripod:=true tripod_serial:=TABLE_CAMERA_SERIAL
-   ```
-
-   If more than two cameras are connected, also pass `wrist_serial:=WRIST_CAMERA_SERIAL` with the wrist camera's serial.
-
-2. Confirm both cameras are publishing color images and camera info on the default topics below.
-
-   | Camera | Image | CameraInfo |
-   |---|---|---|
-   | Wrist | `/camera/camera/color/image_raw` | `/camera/camera/color/camera_info` |
-   | Table | `/tripod/tripod/color/image_raw` | `/tripod/tripod/color/camera_info` |
-
-   Use `ros2 topic list` to find the streams and `ros2 run tf2_ros tf2_echo base_link camera_color_optical_frame` to check the wrist TF. If the cameras are under different namespaces, use the script's `--wrist-image-topic`, `--wrist-info-topic`, `--table-image-topic`, and `--table-info-topic` options.
-
-3. Use a rigid **DICT_5X5_250** board with **ID 6 facing the wrist camera** and **ID 7 facing the table camera**. Measure the outer black square on each face in meters. The nominal side length is 0.150 m. Hold the board so both cameras see all four corners of their respective tags.
-
-4. Measure the ID 7 center relative to the ID 6 center, in ID 6 coordinates, and determine the rotation that maps the ID 7 axes into the ID 6 axes. Each tag frame starts at its center. Viewed from its printed side, **+X** points right, **+Y** points up, and **+Z** points out of the print. The translation includes the face separation and any sideways offset between the printed centers. The board can be held anywhere both cameras see their respective tags.
-
-### Collect and review the calibration
-
-Open a separate terminal on the lab workstation at the repo root. Source the workspace and start the script.
-
-```bash
-source install/setup.bash
-python3 tools/calibrate_table_camera.py --output ~/table_camera_calibration.yaml
-```
-
-Enter the measured side length, the translation in meters as `X Y Z`, and the rotation quaternion as `QX QY QZ QW`. The following command illustrates a board with centered 150 mm tags, aligned printed top edges, and 8 mm between the printed faces. Substitute your measurements. If the two marker sizes differ, pass both sizes after `--marker-size-m` in ID 6, ID 7 order.
-
-```bash
-python3 tools/calibrate_table_camera.py --output ~/table_camera_calibration.yaml \
-  --marker-size-m 0.150 \
-  --tag6-from-tag7-xyz-m 0 0 -0.008 \
-  --tag6-from-tag7-xyzw 0 1 0 0
-```
-
-Keep the board still until the script finishes. It collects 20 image pairs by default and uses wrist TF at each wrist image timestamp. On success it prints IDs 6 and 7, the sample count, and the output path.
-
-The YAML records `parent_frame: base_link`, the table camera's color optical frame, and the translation, XYZW quaternion, and 4×4 matrix that map table-camera points into `base_link`. It also records the RMS and maximum deviation from the mean pose in meters and degrees. If the spread is large, repeat with the board held steadier and both tags clearly visible. Repeat the calibration if the table camera moves.
-
-If collection times out, check the diagnostic for the missing tag, camera stream, camera info, or wrist TF. Also check that both cameras use the same time base if their image timestamps cannot be paired. A failed run leaves any previous YAML intact, so check the terminal for the success message before using the file. The YAML is a standalone calibration record for later use.
-
-### Test with a single wrist tag
-
-With the wrist camera and robot TF running, hold a single ID 6 tag still in front of the stationary wrist camera. Use its measured outer side length in this command.
-
-```bash
-python3 tools/calibrate_table_camera.py --wrist-only-test --marker-size-m 0.150
-```
-
-The script prints the measured tag pose in the wrist camera's optical frame and a simulated table-camera pose in `base_link`. The simulation uses an 8 mm face separation with aligned tag centers and top edges, and a sample table observation with the virtual ID 7 tag facing the camera 0.65 m away. This test exercises tag detection, wrist TF at the image timestamp, and the transform calculation. It prints to the terminal and needs only the wrist camera.
+See the [table camera calibration guide](TABLE_CAMERA_CALIBRATION.md) for the lab setup,
+terminal-by-terminal commands, and the optional single-tag test.
 
 ## How it works
 
