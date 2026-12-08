@@ -111,3 +111,9 @@ This bringup session is still running. Both RealSense nodes report up and the pr
 
 My brief fake-target publish was stopped before the final status check. It may have contributed pairs to the calibrator briefly; current calibration has not succeeded. The current displayed status is still an unsuccessful fit, so restart bringup if there is any doubt about stale calibration data. Two old `ros2 topic hz` monitoring processes from before this session remain; they do not command the robot.
 
+## Follow-up: RealSense reconnect warning
+
+User reported `failed to set power state` and that serial `918512070725` was not found. At that time, both camera nodes still advertised their image and point-cloud topics, and measured rates were wrist color 18.8–23.7 Hz and tripod color 14.1 Hz. The USB enumeration attempt while the camera drivers were active reported `RS2_USB_STATUS_BUSY` / no device; do not treat that enumeration as proof of a missing device while ROS owns the cameras. Similar librealsense USB-interface contention is reported in [issue #10246](https://github.com/realsenseai/librealsense/issues/10246). No restart was performed because both streams were alive. If a stream actually stops, Ctrl-C the bringup first, wait for both `realsense2_camera_node` processes to exit, then run `rs-enumerate-devices -s`; reseat the USB cable / use a direct USB 3 port if the wrist serial remains absent, then relaunch. Never start a second bringup while the current one owns the cameras.
+
+User then asked to run tests locally. I stopped my own bringup, sent SIGINT to its launch process, confirmed both camera nodes exited, and ran `rs-enumerate-devices -s`: both D435i cameras were found (tripod `843112072606`, wrist `918512070725`, firmware `5.17.0.10`). Current state: no camera bringup is running; devices are released for a wrist-only standalone test, then dual bringup if it passes.
+
