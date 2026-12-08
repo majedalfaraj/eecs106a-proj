@@ -742,7 +742,7 @@ def make_parser():
     parser.add_argument('--close_standoff', type=float, default=0.0,
                         help='m, start closing the jaws during APPROACH below this standoff and commit to the try '
                              '(0 = close only at the end). The jaws take ~0.5 s')
-    parser.add_argument('--rocket_length', type=float, default=0.15, help='m (grasp / slip check region)')
+    parser.add_argument('--rocket_length', type=float, default=0.165, help='m (grasp / slip check region)')
     parser.add_argument('--unseen_result', type=str, default='holding', choices=['holding', 'missed'],
                         help='grasp check result when the rocket is not in view after the clamp')
     parser.add_argument('--max_retries', type=int, default=5,

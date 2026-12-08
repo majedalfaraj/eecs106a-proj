@@ -164,7 +164,7 @@ class Detection:
 
 
 def detect_rocket(points_cam, hsv, g_base_cam, hsv_range, box_lo, box_hi, min_points=30,
-                  cluster_radius=0.12, pushback=0.015, min_elongation=2.0, top_percentile=95.0):
+                  cluster_radius=0.12, pushback=0.0125, min_elongation=2.0, top_percentile=95.0):
     """Find the rocket in one colored cloud. See the module docstring for the steps.
 
     points_cam: (N, 3) finite points in the cloud's frame; hsv: (N, 3) uint8 matching rows;

@@ -144,7 +144,7 @@ class JawRegion:
         s = n . (p - apex),  d = |(p - apex) - s n|,   inside <=> |s| <= L + tol and d <= tol + min(|s|, L) tan(max_tilt)
     A rocket that missed hangs in front of / beside the jaws: off the axis, outside."""
 
-    def __init__(self, center_tcp, axis_tcp, rocket_length=0.15, max_tilt_deg=20.0):
+    def __init__(self, center_tcp, axis_tcp, rocket_length=0.165, max_tilt_deg=20.0):
         self.center = np.asarray(center_tcp, dtype=float)
         self.length = float(rocket_length)
         self.tan_tilt = float(np.tan(np.radians(max_tilt_deg)))
@@ -163,7 +163,7 @@ class JawRegion:
         return d <= tol + min(abs(s), self.length) * self.tan_tilt
 
 
-def make_jaw_region(approach_axis, closing_axis, grasp_offset, R_base_tcp, rocket_length=0.15, max_tilt_deg=20.0):
+def make_jaw_region(approach_axis, closing_axis, grasp_offset, R_base_tcp, rocket_length=0.165, max_tilt_deg=20.0):
     """Jaw region for a rocket held as planned: the tracked point sits -grasp_offset along the held axis
     from the tcp origin (p_grasp = p_tracked + grasp_offset * a)."""
     n = held_axis_tcp(approach_axis, closing_axis, R_base_tcp)

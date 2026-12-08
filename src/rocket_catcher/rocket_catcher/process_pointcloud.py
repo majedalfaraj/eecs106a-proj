@@ -71,9 +71,10 @@ class RealSensePCSubscriber(Node):
         self.rocket_v_min = int(self.declare_parameter('rocket_v_min', 80).value)
         self.rocket_min_points = int(self.declare_parameter('rocket_min_points', 30).value)  # lab 5 tape_min_points
 
-        # starting values (assumptions): rocket ~15 cm long, radius ~1.5 cm
+        # Rocket geometry supplied by the user: 16.5 cm long, diameter 2.5 cm.
+        # The visible surface-to-center correction uses the rocket radius.
         self.cluster_radius = float(self.declare_parameter('cluster_radius', 0.12).value)
-        self.pushback = float(self.declare_parameter('pushback', 0.015).value)
+        self.pushback = float(self.declare_parameter('pushback', 0.0125).value)
         self.min_elongation = float(self.declare_parameter('min_elongation', 2.0).value)
         self.tf_at_stamp = bool(self.declare_parameter('tf_at_stamp', True).value)
         self.add_on_set_parameters_callback(self._on_parameter_update)

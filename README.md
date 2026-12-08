@@ -1,6 +1,6 @@
 # Rocket catcher, v4
 
-A UR7e with the wrist RealSense tracks a foam rocket (about 15 cm long and 3 cm across, one solid color). The rocket hangs nose-up on fishing line and someone moves it by hand. The arm:
+A UR7e with the wrist RealSense tracks a foam rocket (16.5 cm long and 2.5 cm in diameter, one solid color). The rocket hangs nose-up on fishing line and someone moves it by hand. The arm:
 
 1. follows the rocket at a standoff;
 2. moves in once tracking is steady;
@@ -172,7 +172,7 @@ Ctrl-C also stops. Never stop `main` with Ctrl-Z or `kill -9`: `forward_velocity
 
 **PLACEHOLDERS to measure or tune on the arm:**
 - **Rocket colors:** the HSV ranges in `config/rockets/*.yaml` (use `hsv_tuner`).
-- **Rocket geometry:** radius 0.015 m (`pushback`) and `--grasp_offset` (default -0.03 m from the centroid).
+- **Rocket geometry:** radius 0.0125 m (`pushback`, updated to match the user's 2.5 cm diameter) and `--grasp_offset` (default -0.03 m from the centroid).
 - **Workspace boxes:** the perception box (`min_x` ... `max_z` in `process_pointcloud`) and the arm box (`--workspace_min/max`).
 - **Approach geometry:** `--standoff 0.15`, `--blind_standoff 0.08`, the RealSense model and its minimum depth.
 - **Latency:** `--latency 0.08` s, from camera to command.

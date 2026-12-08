@@ -41,7 +41,7 @@ def test_red_hue_wrap_around():
 
 
 # ----------------------------------------------------------------------------- synthetic clouds
-def cylinder_surface(center, axis, radius=0.015, length=0.15, n=400, cam=None, rng=None):
+def cylinder_surface(center, axis, radius=0.0125, length=0.165, n=400, cam=None, rng=None):
     """Points on the camera-facing half of a cylinder (what the RealSense sees)."""
     rng = rng or np.random.default_rng(0)
     a = np.asarray(axis, float) / np.linalg.norm(axis)
