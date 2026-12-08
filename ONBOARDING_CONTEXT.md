@@ -99,3 +99,15 @@ Latest user report: wrist/gripper camera looks normal, tripod `color/image_raw` 
 - Current branch is `codex/rocket-catcher-backup`, based on `main` at `51441c1`. Remote push was rejected by automatic approval review because the origin is an external GitHub repository. Keep local commits; ask the user to explicitly approve a push to `origin` if they want remote backup.
 - `ONBOARDING_CONTEXT.md` and `hsv_tuner.png` were untracked before these edits. Only this context file is intended to be added to the current commit; do not stage `hsv_tuner.png` without asking.
 
+## Active camera bringup (started 2026-12-07, later session)
+
+User explicitly asked to run the project. Rebuilt the updated package successfully, then started sensing/calibration only (no `main`, no controller switch, no gripper calls):
+
+```bash
+distrobox enter --name ros2 -- bash -lc 'source /opt/ros/humble/setup.bash && cd /home/cc/ee106a/fa26/class/ee106a-abp/eecs106a-proj && source install/setup.bash && ros2 launch rocket_catcher bringup.launch.py rocket_color:=pink tripod:=true tripod_serial:=843112072606 wrist_serial:=918512070725 tripod_color:=pink_tripod color_profile:=640x480x30 tripod_profile:=640x480x15 launch_rviz:=false'
+```
+
+This bringup session is still running. Both RealSense nodes report up and the project nodes `/process_pointcloud`, `/tripod_perception`, and `/calibrate_tripod` are present. `main` is absent. Logs show occasional wrist detections below the 30-point threshold (18 and 24 points), tripod detections below threshold (0 points / clusters), and calibration feedback that the observed wrist motion is mostly along one line. Calibration is therefore not complete. Move the rocket through a small two-dimensional path, centered in both live camera views, and check/tune pink profiles before proceeding. Do not start the catcher until tripod calibration succeeds and perception is stable.
+
+My brief fake-target publish was stopped before the final status check. It may have contributed pairs to the calibrator briefly; current calibration has not succeeded. The current displayed status is still an unsuccessful fit, so restart bringup if there is any doubt about stale calibration data. Two old `ros2 topic hz` monitoring processes from before this session remain; they do not command the robot.
+
