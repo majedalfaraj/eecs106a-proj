@@ -77,17 +77,6 @@ def hsv_mask(hsv, h_min, h_max, s_min, v_min, s_max=255, v_max=255):
 
 
 # ----------------------------------------------------------------------------- geometry
-def project_points(points, K):
-    """Pinhole projection (lab camera model): (N, 3) points in a camera's optical frame (x right, y down,
-    z forward) -> (N, 2) pixels (u, v) with the 3x3 intrinsics K, and a mask of the points in front of it."""
-    p = np.asarray(points, dtype=float).reshape(-1, 3)
-    front = p[:, 2] > 1e-6
-    uv = np.full((len(p), 2), np.nan)
-    uv[front, 0] = K[0][0] * p[front, 0] / p[front, 2] + K[0][2]
-    uv[front, 1] = K[1][1] * p[front, 1] / p[front, 2] + K[1][2]
-    return uv, front
-
-
 def transform_points(points, g):
     """(N, 3) points mapped by the 4x4 transform g: p' = R p + t."""
     g = np.asarray(g, dtype=float)
@@ -164,7 +153,7 @@ class Detection:
 
 
 def detect_rocket(points_cam, hsv, g_base_cam, hsv_range, box_lo, box_hi, min_points=30,
-                  cluster_radius=0.12, pushback=0.0125, min_elongation=2.0, top_percentile=95.0):
+                  cluster_radius=0.12, pushback=0.015, min_elongation=2.0, top_percentile=95.0):
     """Find the rocket in one colored cloud. See the module docstring for the steps.
 
     points_cam: (N, 3) finite points in the cloud's frame; hsv: (N, 3) uint8 matching rows;

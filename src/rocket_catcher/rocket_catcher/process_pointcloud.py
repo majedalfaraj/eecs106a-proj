@@ -13,21 +13,12 @@
 #     because the camera moves with the arm while it tracks (ASSUMPTION: worth it; set false to get
 #     exactly the lab's Time() lookup);
 #   * outputs: /rocket_pose (centroid), /rocket_top (top end), /rocket_axis (PCA axis, only when the
-#     cloud is elongated), /rocket_points (inliers) and /rocket_markers + /filter_planes;
-#   * tripod camera (bringup tripod:=true runs a second copy): cloud_topic picks the camera, topic_prefix
-#     puts the outputs under /tripod/..., and target_frame:='' keeps everything in the camera's own frame
-#     (no TF needed; calibrate_tripod moves it to base_link). In that frame the box min_*/max_* is in the
-#     camera's optical axes (x right, y down, z forward) and /rocket_top and /rocket_axis are not meaningful
-#     ("up" is base_link z): only the centroid /tripod/rocket_pose is used;
-#   * debug_image:=true (on for the tripod) publishes <prefix>/detection_image, the camera picture with
-#     every pixel in the HSV range tinted blue, the 3D points it picked as the rocket in green and the
-#     rocket centre as a red circle with its distance, or "NO ROCKET: <reason>". Shows at a glance when it
-#     takes a shirt or a hand for the rocket (view it in RViz with an Image display).
+#     cloud is elongated), /rocket_points (inliers) and /rocket_markers + /filter_planes.
 import rclpy
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.duration import Duration
-from sensor_msgs.msg import PointCloud2, Image, CameraInfo
+from sensor_msgs.msg import PointCloud2
 from geometry_msgs.msg import Point, PointStamped, Vector3Stamped
 from std_msgs.msg import Header
 import numpy as np
@@ -50,9 +41,7 @@ BOOL_PARAMS = ('tf_at_stamp',)
 class RealSensePCSubscriber(Node):
     def __init__(self):
         super().__init__('realsense_pc_subscriber')
-        self.target_frame = self.declare_parameter('target_frame', 'base_link').value   # '' = the cloud's frame
-        cloud_topic = self.declare_parameter('cloud_topic', '/camera/camera/depth/color/points').value
-        prefix = self.declare_parameter('topic_prefix', '').value.rstrip('/')    # '/tripod' for the tripod camera
+        self.target_frame = self.declare_parameter('target_frame', 'base_link').value
 
         # Workspace box in base_link where the rocket can be (lab 5 had max_y / min_z / max_z).
         # PLACEHOLDER values: set them from the real table layout, watch /filter_planes in RViz.
@@ -71,28 +60,14 @@ class RealSensePCSubscriber(Node):
         self.rocket_v_min = int(self.declare_parameter('rocket_v_min', 80).value)
         self.rocket_min_points = int(self.declare_parameter('rocket_min_points', 30).value)  # lab 5 tape_min_points
 
-        # Rocket geometry supplied by the user: 16.5 cm long, diameter 2.5 cm.
-        # The visible surface-to-center correction uses the rocket radius.
+        # starting values (assumptions): rocket ~15 cm long, radius ~1.5 cm
         self.cluster_radius = float(self.declare_parameter('cluster_radius', 0.12).value)
-        self.pushback = float(self.declare_parameter('pushback', 0.0125).value)
+        self.pushback = float(self.declare_parameter('pushback', 0.015).value)
         self.min_elongation = float(self.declare_parameter('min_elongation', 2.0).value)
         self.tf_at_stamp = bool(self.declare_parameter('tf_at_stamp', True).value)
         self.add_on_set_parameters_callback(self._on_parameter_update)
 
-        self.debug_image = bool(self.declare_parameter('debug_image', False).value)
-        image_topic = self.declare_parameter('image_topic', '/camera/camera/color/image_raw').value
-        info_topic = self.declare_parameter('camera_info_topic', '/camera/camera/color/camera_info').value
-        self.last_image = None          # latest color Image (debug_image)
-        self.K = None                   # its 3x3 intrinsics
-        self.last_debug = 0.0
-        if self.debug_image:
-            from cv_bridge import CvBridge
-            self.bridge = CvBridge()
-            self.create_subscription(Image, image_topic, self._on_image, 1)
-            self.create_subscription(CameraInfo, info_topic, self._on_info, 1)
-            self.debug_pub = self.create_publisher(Image, prefix + '/detection_image', 1)
-
-        self.bounds_pub = self.create_publisher(MarkerArray, prefix + '/filter_planes', 1)
+        self.bounds_pub = self.create_publisher(MarkerArray, '/filter_planes', 1)
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -100,17 +75,17 @@ class RealSensePCSubscriber(Node):
         # Subscribers
         self.pc_sub = self.create_subscription(
             PointCloud2,
-            cloud_topic,
+            '/camera/camera/depth/color/points',
             self.pointcloud_callback,
             1       # lab 5 had 10: slower than the camera, a queue of 10 adds up to 10 frames of lag
         )
 
         # Publishers
-        self.rocket_pose_pub = self.create_publisher(PointStamped, prefix + '/rocket_pose', 1)
-        self.rocket_top_pub = self.create_publisher(PointStamped, prefix + '/rocket_top', 1)
-        self.rocket_axis_pub = self.create_publisher(Vector3Stamped, prefix + '/rocket_axis', 1)
-        self.rocket_points_pub = self.create_publisher(PointCloud2, prefix + '/rocket_points', 1)
-        self.marker_pub = self.create_publisher(MarkerArray, prefix + '/rocket_markers', 1)
+        self.rocket_pose_pub = self.create_publisher(PointStamped, '/rocket_pose', 1)
+        self.rocket_top_pub = self.create_publisher(PointStamped, '/rocket_top', 1)
+        self.rocket_axis_pub = self.create_publisher(Vector3Stamped, '/rocket_axis', 1)
+        self.rocket_points_pub = self.create_publisher(PointCloud2, '/rocket_points', 1)
+        self.marker_pub = self.create_publisher(MarkerArray, '/rocket_markers', 1)
 
         self.get_logger().info("Subscribed to PointCloud2 topic and marker publisher ready")
 
@@ -126,20 +101,18 @@ class RealSensePCSubscriber(Node):
 
     def pointcloud_callback(self, msg: PointCloud2):
         source_frame = msg.header.frame_id
+        try:
+            tf = self.lookup(source_frame, msg.header.stamp)
+        except TransformException as ex:
+            self.get_logger().warn(f'Could not transform {source_frame} to {self.target_frame}: {ex}',
+                                   throttle_duration_sec=2.0)
+            return
+        tr, rot = tf.transform.translation, tf.transform.rotation
         g_base_cam = np.eye(4)
-        if self.target_frame:
-            try:
-                tf = self.lookup(source_frame, msg.header.stamp)
-            except TransformException as ex:
-                self.get_logger().warn(f'Could not transform {source_frame} to {self.target_frame}: {ex}',
-                                       throttle_duration_sec=2.0)
-                return
-            tr, rot = tf.transform.translation, tf.transform.rotation
-            g_base_cam[:3, :3] = quat_to_rot(rot.x, rot.y, rot.z, rot.w)
-            g_base_cam[:3, 3] = [tr.x, tr.y, tr.z]
+        g_base_cam[:3, :3] = quat_to_rot(rot.x, rot.y, rot.z, rot.w)
+        g_base_cam[:3, 3] = [tr.x, tr.y, tr.z]
 
-        # everything we publish is in target_frame (base_link), or in the cloud's frame when target_frame is ''
-        header = Header(stamp=msg.header.stamp, frame_id=self.target_frame or source_frame)
+        header = Header(stamp=msg.header.stamp, frame_id=self.target_frame)   # everything we publish is in base_link
         self.publish_filter_planes(header)
 
         points_cam, hsv = self.points_and_colors(msg)
@@ -154,9 +127,6 @@ class RealSensePCSubscriber(Node):
             (self.min_x, self.min_y, self.min_z), (self.max_x, self.max_y, self.max_z),
             min_points=self.rocket_min_points, cluster_radius=self.cluster_radius,
             pushback=self.pushback, min_elongation=self.min_elongation)
-
-        if self.debug_image:
-            self.publish_debug_image(source_frame, det, g_base_cam)
 
         if not det.found:
             self.get_logger().info(f'No rocket: {det.reason}', throttle_duration_sec=2.0)
@@ -179,56 +149,6 @@ class RealSensePCSubscriber(Node):
             pub.publish(pose)
 
         self.publish_rocket_markers(header, det)
-
-    def _on_image(self, msg):
-        self.last_image = msg
-
-    def _on_info(self, msg):
-        self.K = np.array(msg.k, dtype=float).reshape(3, 3)
-
-    def publish_debug_image(self, cloud_frame, det, g_base_cam):
-        """<prefix>/detection_image at most 10 times a second (see the header comment)."""
-        now = self.get_clock().now().nanoseconds * 1e-9
-        if self.last_image is None or self.K is None or now - self.last_debug < 0.1:
-            return
-        self.last_debug = now
-        import cv2
-        img = self.bridge.imgmsg_to_cv2(self.last_image, 'bgr8').copy()
-        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-        mask = pcore.hsv_mask(hsv, self.rocket_h_min, self.rocket_h_max, self.rocket_s_min, self.rocket_v_min)
-        img[mask] = (0.4 * img[mask] + 0.6 * np.array([255, 80, 0])).astype(np.uint8)    # in the colour range: blue
-        h, w = img.shape[:2]
-        if det.found:
-            # detection (target frame) -> cloud frame -> colour camera frame (depth and colour lenses are ~1.5 cm
-            # apart; use the camera's own TF when it is there) -> pixels
-            g_cloud = np.linalg.inv(g_base_cam)
-            g_color_cloud = np.eye(4)
-            try:
-                tf = self.tf_buffer.lookup_transform(self.last_image.header.frame_id, cloud_frame, Time())
-                tr, rot = tf.transform.translation, tf.transform.rotation
-                g_color_cloud[:3, :3] = quat_to_rot(rot.x, rot.y, rot.z, rot.w)
-                g_color_cloud[:3, 3] = [tr.x, tr.y, tr.z]
-            except TransformException:
-                pass
-            g = g_color_cloud @ g_cloud
-            uv, front = pcore.project_points(pcore.transform_points(det.inliers, g), self.K)
-            for u, v in uv[front][::max(1, int(front.sum()) // 400)].astype(int):
-                if 0 <= u < w and 0 <= v < h:
-                    cv2.circle(img, (int(u), int(v)), 2, (0, 255, 0), -1)
-            c = pcore.transform_points(np.asarray(det.centroid).reshape(1, 3), g)[0]
-            cuv, cfront = pcore.project_points(c.reshape(1, 3), self.K)
-            if cfront[0]:
-                cu, cv_ = (int(x) for x in cuv[0])
-                cv2.circle(img, (cu, cv_), 14, (0, 0, 255), 3)
-            text = f'ROCKET {np.linalg.norm(c):.2f} m away, {det.n_inliers} points (blue = in colour range)'
-            color = (0, 255, 0)
-        else:
-            text, color = f'NO ROCKET: {det.reason}', (0, 0, 255)
-        cv2.putText(img, text[:90], (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4)
-        cv2.putText(img, text[:90], (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
-        out = self.bridge.cv2_to_imgmsg(img, 'bgr8')
-        out.header = self.last_image.header
-        self.debug_pub.publish(out)
 
     def points_and_colors(self, msg):
         """(N, 3) finite xyz in the cloud frame and the matching (N, 3) HSV (lab 5 point_colors_hsv:

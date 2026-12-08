@@ -40,7 +40,7 @@ def test_command_line_overrides_the_file():
 def test_config_none_keeps_code_defaults():
     parser = make_parser()
     assert apply_config(parser, ['--config', 'none']) is None
-    assert parser.parse_args([]).rocket_length == 0.165
+    assert parser.parse_args([]).rocket_length == 0.15
 
 
 def test_bad_files_are_refused(tmp_path):

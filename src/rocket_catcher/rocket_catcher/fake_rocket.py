@@ -23,7 +23,7 @@ class FakeRocket(Node):
         self.period = float(self.declare_parameter('period', 6.0).value)               # s
         self.rate = float(self.declare_parameter('rate', 15.0).value)                  # Hz, ~ the real cloud rate
         self.noise = float(self.declare_parameter('noise', 0.002).value)               # m, per axis
-        self.rocket_length = float(self.declare_parameter('rocket_length', 0.165).value)
+        self.rocket_length = float(self.declare_parameter('rocket_length', 0.15).value)
         self.publish_axis = bool(self.declare_parameter('publish_axis', True).value)
         if self.pattern not in pcore.FAKE_PATTERNS:
             raise ValueError(f'pattern must be one of {pcore.FAKE_PATTERNS}')
