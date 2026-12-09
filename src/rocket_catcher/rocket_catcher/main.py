@@ -46,7 +46,17 @@ from . import perception_core as pcore
 from .catch_plan import CloseParams
 from .catcher_config import apply_config
 from .catcher_core import DEBUG_FIELDS, CatcherCore, CoreParams
-from .controller_v5 import CartesianController, cap_joint_speeds, dls_joint_velocities, joint_guard, joint_text
+from .controller_v5 import (JOINT_NAMES, CartesianController, cap_joint_speeds, dls_joint_velocities, joint_guard,
+                            joint_text)
+
+try:
+    from ur_dashboard_msgs.msg import SafetyMode           # ur_robot_driver: /io_and_status_controller/safety_mode
+except ImportError:
+    SafetyMode = None
+SAFETY_MODES = {1: 'NORMAL', 2: 'REDUCED', 3: 'PROTECTIVE_STOP', 4: 'RECOVERY', 5: 'SAFEGUARD_STOP',
+                6: 'SYSTEM_EMERGENCY_STOP', 7: 'ROBOT_EMERGENCY_STOP', 8: 'VIOLATION', 9: 'FAULT',
+                10: 'VALIDATE_JOINT_ID', 11: 'UNDEFINED', 12: 'AUTOMATIC_MODE_SAFEGUARD_STOP',
+                13: 'SYSTEM_THREE_POSITION_ENABLING_STOP'}
 from .fsm import GripperModel
 from .fsm_v5 import STOP, FsmV5Params
 from .kf_tracker import TrackerParams
@@ -62,6 +72,12 @@ G_TCP[2, 3] = GRIPPER_LENGTH
 JOINT_STATE_TIMEOUT = 0.1             # s
 TF_TIMEOUT = 0.2                      # s
 SPEED_SCALING_TOPIC = '/speed_scaling_state_broadcaster/speed_scaling'
+# rad/s^2, largest change of any joint speed command per second. Lab Dec 8, 11:15 PM: the robot powered off with
+# C306A3 "received joint acceleration target is invalid" (then C271A1 / C281A3 joint fault): the commands stepped
+# (go, back-off, zero on a stop). Every command, zeros included, now ramps at this rate (whole vector scaled, so
+# the tcp keeps its direction). 6 rad/s^2 is above what tracking a swing needs (sim p99 ~5-8 at the tcp's
+# a_max) and far below the joints' torque limits.
+JOINT_ACC_MAX = 6.0
 
 
 def stamp_s(stamp):
@@ -105,9 +121,16 @@ class RocketCatcherV5(Node):
         if a.tripod_mode != 'off':
             self.create_subscription(PointStamped, '/tripod/rocket_pose_base', self.tripod_callback, 10)
         self.create_subscription(Float64, SPEED_SCALING_TOPIC, self.scaling_callback, 10)
+        self._scaling_prev = 1.0
+        self._safety_prev = 1
+        self._hist = []
+        if SafetyMode is not None:
+            self.create_subscription(SafetyMode, '/io_and_status_controller/safety_mode', self.safety_callback, 10)
         self.create_subscription(Empty, '/catcher/stop', lambda _: self.core.command('x'), 10)
         self.create_subscription(String, '/catcher/command', lambda m: self.core.command(m.data), 10)
         self._velocity_pub = self.create_publisher(Float64MultiArray, '/forward_velocity_controller/commands', 10)
+        self._q_sent = np.zeros(6)
+        self._t_sent = time.monotonic()
         self.gripper_cli = self.create_client(Trigger, '/toggle_gripper')
         self.state_pub = self.create_publisher(String, '/catcher/state', 10)
         self.goal_pub = self.create_publisher(PoseStamped, '/catcher/goal', 10)
@@ -166,7 +189,49 @@ class RocketCatcherV5(Node):
     def scaling_callback(self, msg):
         self._callbacks_run += 1
         v = float(msg.data)
-        self.core.set_speed_scaling(self.now_s(), v / 100.0 if v > 1.5 else v)   # percent or fraction
+        v = v / 100.0 if v > 1.5 else v                                                # percent or fraction
+        if v < 0.01 and self._scaling_prev >= 0.01:
+            self.report_stop('robot speed scaling went to 0 (protective / safeguard stop or paused program)')
+        if v < 0.01:
+            self._q_sent = np.zeros(6)          # the robot is not moving: ramp up from rest when it resumes
+        self._scaling_prev = v
+        self.core.set_speed_scaling(self.now_s(), v)
+
+    def safety_callback(self, msg):
+        self._callbacks_run += 1
+        mode = int(msg.mode)
+        if mode != self._safety_prev:
+            name = SAFETY_MODES.get(mode, str(mode))
+            (self.get_logger().info if mode == 1 else self.get_logger().error)(f'Robot safety mode: {name}')
+            if mode != 1:
+                self.report_stop(f'safety mode {name}')
+        self._safety_prev = mode
+
+    def note_command(self, t, qdot, v, w, arm):
+        """Last 1 s of what we sent and what the arm did (for report_stop)."""
+        self._hist.append((t, np.asarray(qdot, dtype=float).copy(), float(np.linalg.norm(v)),
+                           float(np.linalg.norm(w)), np.asarray(arm['qdot'], dtype=float).copy()))
+        while self._hist and t - self._hist[0][0] > 1.0:
+            self._hist.pop(0)
+
+    def report_stop(self, why):
+        """When the robot stops itself: the largest speeds we commanded in the second before, so they can be
+        compared with the limits on the teach pendant (Installation > Safety > Robot limits / Joints)."""
+        if not self._hist:
+            self.get_logger().error(f'ROBOT STOPPED ({why}); nothing commanded in the last second')
+            return
+        qc = np.array([h[1] for h in self._hist])
+        qm = np.array([h[4] for h in self._hist])
+        j = int(np.argmax(np.max(np.abs(qc), axis=0)))
+        acc = np.abs(np.diff(qc, axis=0)).max(axis=0) / 0.01 if len(qc) > 1 else np.zeros(6)
+        self.get_logger().error(
+            f'ROBOT STOPPED ({why}). Last 1 s: tcp speed command up to {max(h[2] for h in self._hist):.2f} m/s, '
+            f'turn {np.degrees(max(h[3] for h in self._hist)):.0f} deg/s; joint speed command up to '
+            f'{np.degrees(np.max(np.abs(qc))):.0f} deg/s ({JOINT_NAMES[j]}), measured up to '
+            f'{np.degrees(np.max(np.abs(qm))):.0f} deg/s; per joint cmd deg/s: '
+            + ' '.join(f'{np.degrees(x):.0f}' for x in np.max(np.abs(qc), axis=0))
+            + '; largest per-tick change deg/s^2: ' + ' '.join(f'{np.degrees(x):.0f}' for x in acc)
+            + '. Compare with the pendant limits and read its log tab for the exact reason')
 
     # ------------------------------------------------------------------ lab 7 helpers
     def find_g(self, source_frame):
@@ -191,11 +256,28 @@ class RocketCatcherV5(Node):
             self.send_zero()
             return
         qdot = cap_joint_speeds(qdot, min(float(self.args.max_joint_speed), 3.0))
+        now = time.monotonic()
+        dt = min(max(now - self._t_sent, 0.002), 0.02)
+        self._t_sent = now
+        step = qdot - self._q_sent
+        k = float(np.max(np.abs(step))) / (JOINT_ACC_MAX * dt)
+        if k > 1.0:
+            step = step / k
+        self._q_sent = self._q_sent + step
         if self.args.print_velocities:
-            print(qdot)
-        self._velocity_pub.publish(Float64MultiArray(data=qdot.tolist()))
+            print(self._q_sent)
+        self._velocity_pub.publish(Float64MultiArray(data=self._q_sent.tolist()))
 
     def send_zero(self):
+        """Zero joint speeds, reached at JOINT_ACC_MAX (call every tick; ramp_to_zero blocks until stopped)."""
+        self.send_velocity(np.zeros(6))
+
+    def ramp_to_zero(self, timeout=1.0):
+        t_end = time.monotonic() + timeout
+        while np.max(np.abs(self._q_sent)) > 1e-4 and time.monotonic() < t_end:
+            self.send_zero()
+            time.sleep(0.008)
+        self._q_sent = np.zeros(6)
         self._velocity_pub.publish(Float64MultiArray(data=[0.0] * 6))
 
     def spin_pending(self, max_callbacks=50):
@@ -382,6 +464,7 @@ class RocketCatcherV5(Node):
                     self.send_zero()
                 else:
                     self.send_velocity(qdot)
+                self.note_command(t, self._q_sent, out.v, out.w, arm)
             self.debug_pub.publish(Float64MultiArray(data=[float(x) for x in out.debug]))
             if t - last_pub > 0.05:
                 last_pub = t
@@ -392,7 +475,7 @@ class RocketCatcherV5(Node):
                 last_log = t
                 self.get_logger().info(('[dry_run] ' if self.args.dry_run else '') + self.core.status(t, arm)
                                        + f' | {self._joint_note}')
-        self.send_zero()
+        self.ramp_to_zero()
         self.get_logger().info(self.core.fsm.stats_text())
 
 
@@ -503,9 +586,7 @@ def main(args=None):
         node.get_logger().info('Interrupted by user')
     finally:
         try:
-            for _ in range(5):
-                node.send_zero()
-                time.sleep(0.02)
+            node.ramp_to_zero()
         except Exception as e:
             logger.error(f'Failed to send zero velocity: {e}')
         if not a.dry_run:
