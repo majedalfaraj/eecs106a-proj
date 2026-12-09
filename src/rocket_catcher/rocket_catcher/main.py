@@ -346,7 +346,12 @@ class RocketCatcherV5(Node):
             arm = self.arm_state(t)
             out = self.core.tick(t, dt, arm)
             for level, text in out.logs:
-                (self.get_logger().warn if level == 'warn' else self.get_logger().info)(text)
+                # two call sites: rclpy refuses a different severity from the same line ("Logger severity
+                # cannot be changed between calls", lab Dec 8 after the first INSPECT)
+                if level == 'warn':
+                    self.get_logger().warn(text)
+                else:
+                    self.get_logger().info(text)
             for kind in out.gripper:
                 self.get_logger().info(f'Gripper: {kind} (toggle)')
                 self.toggle_gripper(kind)
