@@ -61,6 +61,7 @@ from .fsm import GripperModel
 from .fsm_v5 import STOP, FsmV5Params
 from .kf_tracker import TrackerParams
 from .kinematics import UR7E_TWISTS, quat_to_rot, rot_to_quat, spatial_twist
+from . import poses as saved_poses
 from .readiness import tcp_point_velocity
 
 logging.basicConfig(level=logging.INFO)
@@ -405,7 +406,36 @@ class RocketCatcherV5(Node):
         return msg
 
     # ------------------------------------------------------------------ main loop
+    def go_to_saved_pose(self, name):
+        """--pose: move to a pose saved with `pose save` (poses.py) before tracking starts. Same slow, smooth
+        joint-space move as `pose go`; Enter to go, Ctrl-C to quit. Not done in --dry_run."""
+        poses = saved_poses.load_poses(saved_poses.DEFAULT_FILE)
+        if name not in poses:
+            self.get_logger().warn(f"--pose: no saved pose {name!r} in {saved_poses.DEFAULT_FILE} (have: "
+                                   f"{', '.join(poses) or 'none'}); starting from where the arm is")
+            return
+        q_now = list(self.get_joint_state()[0])
+        q_goal = saved_poses.entry_joints(poses[name])
+        if max(abs(a - b) for a, b in zip(q_goal, q_now)) < np.radians(0.5):
+            self.get_logger().info(f'--pose: already at {name!r}')
+            return
+        T = saved_poses.move_time(q_now, q_goal, 0.35)
+        print(f'Move to saved pose {name!r} in {T:.1f} s (straight line in joint space, NOT collision-checked):\n  '
+              + saved_poses.describe(q_now, q_goal))
+        if self.args.dry_run:
+            self.get_logger().info('[dry_run] not moving to the saved pose')
+            return
+        if not sys.stdin.isatty():
+            self.get_logger().warn('--pose: no terminal to confirm the move; not moving')
+            return
+        input('Press Enter to move there (Ctrl-C to quit) ')
+        saved_poses.activate_trajectory_controller()
+        saved_poses.go(self, q_goal, T)
+        self.get_logger().info(f'--pose: at {name!r}')
+
     def run(self):
+        if self.args.pose:
+            self.go_to_saved_pose(self.args.pose)
         if not self.args.dry_run:
             switch_controllers('pid')
         else:
@@ -518,6 +548,9 @@ def make_parser():
     p.add_argument('--dry_run', action='store_true', help='compute and log everything, send zero velocity, no gripper')
     p.add_argument('--print_velocities', action='store_true')
     p.add_argument('--color', type=str, default=None, help='push ~/rocket_profiles/<color>.yaml at startup')
+    p.add_argument('--pose', type=str, nargs='?', const='start', default=None,
+                   help='first move to this pose saved with `ros2 run rocket_catcher pose save <name>` '
+                        '(--pose alone = start); skipped with a warning if it is not saved')
     # where to grab
     p.add_argument('--grasp_percentile', type=float, default=25.0, help='% of the rocket length from the bottom')
     p.add_argument('--rocket_length', type=float, default=0.165)

@@ -77,3 +77,4 @@ tripod_offset_max: 0.04   # m, learned wrist-vs-tripod x, y offset above this: t
 
 # --- startup ---
 color: null               # e.g. pink: push ~/rocket_profiles/pink.yaml at startup
+pose: null                # e.g. start: first move to the pose saved with `ros2 run rocket_catcher pose save start`
