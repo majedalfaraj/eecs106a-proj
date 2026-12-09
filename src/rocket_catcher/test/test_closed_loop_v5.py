@@ -67,7 +67,9 @@ def episode(seed, A=0.08, line_true=0.84, tripod=False, T_end=8.0, arm_lag=0.03)
             c, n, k = gripper_axes(R, 'z', '-x')
             rel = g - p
             side, depth, along = abs(rel @ c), -(rel @ n), -(rel @ k)
-            ok = (side <= closep.half_clearance and -closep.depth_out <= depth <= closep.depth_in
+            # no upper depth limit: past the jaw centre the palm pushes the rocket along (this sim rocket goes
+            # through the palm, the real one cannot), so 'too deep' is still in the jaws
+            ok = (side <= closep.half_clearance and -closep.depth_out <= depth
                   and -(0.1 * L + 0.011 - 0.010) <= along)
             return dict(closed=True, caught=ok, p=p_close, side=side, depth=depth, along=along, t=t,
                         stats=core.fsm.stats)

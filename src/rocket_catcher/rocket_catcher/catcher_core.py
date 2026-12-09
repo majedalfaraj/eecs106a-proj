@@ -95,10 +95,11 @@ class CoreParams:
     max_start_turn_deg: float = 60.0   # deg, larger turns to the grasp orientation are refused
     hover_deadband: float = 0.01       # m, TRACK: position error below this is not chased (detection noise)
     hover_ff_deadband: float = 0.05    # m/s, TRACK: estimated rocket speed below this is not fed forward
-    push_through: float = 0.04       # m, the push ends this far PAST the jaw centre (lab Dec 8: it stopped
+    push_through: float = 0.05       # m, the push ends this far PAST the jaw centre (lab Dec 8: it stopped
                                        # ~1 inch short and closed on air; jaw opening assumed 5 cm deep)
     push_speed: float = 0.08         # m/s faster than the rocket at the jaw centre and after it (palm push)
-    close_lead: float = 0.0          # s before reaching the jaw centre that the close toggle is sent
+    close_lead: float = 0.0          # (unused since Dec 9: see close_depth)
+    close_depth: float = 0.015       # m the jaw centre must be PAST the rocket (measured arm vs estimate) to close
     back_dist: float = 0.15          # m, after the close: back off (jaws closed) so a missed rocket is > 0.195 m
                                      # from the camera (0.14 m behind the jaws; the push left it ~4 cm deep)
     back_check_time: float = 0.8     # s for that back-off
@@ -378,8 +379,15 @@ class CatcherCore:
             return False, False, False, 'no arm data'
         t_c = self.closep.contact_time
         t_arr = self.dprof.t_arrival()
-        window = t >= t_arr - self.cp.close_lead - 1e-6
-        late = t > t_arr + self.closep.close_wait
+        # close on where the ARM is, not on the clock (lab Dec 9: aligned but closed a bit early: the arm trails
+        # its reference, so at the planned arrival the rocket was not in the jaws yet). The close window opens
+        # when the measured jaw centre is close_depth PAST the rocket (pushed into the bucket), or at the end of
+        # the push as a fallback; give up close_wait after that.
+        depth_now = float((arm['p'] - est.p) @ self.n) if (est.valid and self.n is not None) else -1.0
+        self.depth_now = depth_now
+        t_push_end = t_arr + self.cp.push_through / max(self.cp.push_speed, 1e-6)
+        window = depth_now >= self.cp.close_depth or t >= t_push_end
+        late = t > t_push_end + self.closep.close_wait
         if not window:
             return False, False, late, ''
         d_contact = self.dprof.at(t + t_c)[0]

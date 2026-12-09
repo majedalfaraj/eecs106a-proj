@@ -522,8 +522,8 @@ def make_parser():
     # controller
     p.add_argument('--Kp', type=float, default=3.3)
     p.add_argument('--Ki', type=float, default=0.0)
-    p.add_argument('--v_max', type=float, default=0.35)
-    p.add_argument('--a_max', type=float, default=1.0)
+    p.add_argument('--v_max', type=float, default=0.4)
+    p.add_argument('--a_max', type=float, default=1.2)
     p.add_argument('--max_joint_speed', type=float, default=1.0)
     p.add_argument('--speed_slider', type=float, default=None)
     p.add_argument('--min_speed_scaling', type=float, default=0.9)

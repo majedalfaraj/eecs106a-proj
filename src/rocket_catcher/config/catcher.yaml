@@ -27,8 +27,8 @@ line_length: 0.84         # m, MEASURE with a tape: rod tip to the middle of the
 # --- controller (controller_v5.py) ---
 Kp: 3.3                   # 1/s = 1 / (2 x 0.15 s delay) (SIMC). Starting value
 Ki: 0.0                   # off; if used: Ki = Kp / (8 x 0.15 s) = 2.7 with conditional integration
-v_max: 0.35               # m/s tcp speed limit. SAFE START: 0.8 + 4 m/s^2 faulted the joints (C306A3)
-a_max: 1.0                # m/s^2 (rocket swing needs w^2 A = 0.9 at A 8 cm)
+v_max: 0.4                # m/s tcp speed limit (lab Dec 9: 0.4 / 1.2 better than 0.35 / 1.0, no fault; 0.8 / 4 faulted C306A3)
+a_max: 1.2                # m/s^2 (joint acceleration cap = 2.5 x this = 3.0 rad/s^2)
 max_joint_speed: 1.0      # rad/s per joint (lab 7 value)
 speed_slider: 1.0         # set ONCE at startup (fixed, never divided out). Use the value the lab allows; below 1
                           # the arm can only follow slower swings (lower swing_amplitude to match)
