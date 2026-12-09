@@ -75,9 +75,9 @@ SPEED_SCALING_TOPIC = '/speed_scaling_state_broadcaster/speed_scaling'
 # rad/s^2, largest change of any joint speed command per second. Lab Dec 8, 11:15 PM: the robot powered off with
 # C306A3 "received joint acceleration target is invalid" (then C271A1 / C281A3 joint fault): the commands stepped
 # (go, back-off, zero on a stop). Every command, zeros included, now ramps at this rate (whole vector scaled, so
-# the tcp keeps its direction). 6 rad/s^2 is above what tracking a swing needs (sim p99 ~5-8 at the tcp's
-# a_max) and far below the joints' torque limits.
-JOINT_ACC_MAX = 6.0
+# the tcp keeps its direction). 6 rad/s^2 still faulted (11:24 PM, per-tick changes up to 8.7 rad/s^2 at
+# 0.8 m/s, 4 m/s^2); 2.5 goes with a_max 1 m/s^2 (~2 rad/s^2 at a 0.5 m lever). Raise both together.
+JOINT_ACC_MAX = 2.5
 
 
 def stamp_s(stamp):
@@ -514,17 +514,17 @@ def make_parser():
     p.add_argument('--standoff', type=float, default=0.20, help='m, hover distance')
     p.add_argument('--blind_distance', type=float, default=0.07, help='m, standoff where wrist depth drops out')
     p.add_argument('--lead', type=float, default=0.05, help='s, reference uses the estimate this far ahead')
-    p.add_argument('--t_min', type=float, default=0.8, help='s, shortest move-in')
-    p.add_argument('--t_max', type=float, default=1.4, help='s, longest move-in worth trying')
+    p.add_argument('--t_min', type=float, default=1.2, help='s, shortest move-in')
+    p.add_argument('--t_max', type=float, default=2.0, help='s, longest move-in worth trying')
     p.add_argument('--back_time', type=float, default=0.6)
     p.add_argument('--swing_amplitude', type=float, default=0.10, help='m, MEASURE')
     p.add_argument('--line_length', type=float, default=0.84, help='m')
     # controller
     p.add_argument('--Kp', type=float, default=3.3)
     p.add_argument('--Ki', type=float, default=0.0)
-    p.add_argument('--v_max', type=float, default=0.8)
-    p.add_argument('--a_max', type=float, default=4.0)
-    p.add_argument('--max_joint_speed', type=float, default=1.5)
+    p.add_argument('--v_max', type=float, default=0.35)
+    p.add_argument('--a_max', type=float, default=1.0)
+    p.add_argument('--max_joint_speed', type=float, default=1.0)
     p.add_argument('--speed_slider', type=float, default=None)
     p.add_argument('--min_speed_scaling', type=float, default=0.9)
     p.add_argument('--search_speed', type=float, default=0.15)

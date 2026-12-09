@@ -17,8 +17,8 @@ standoff: 0.20            # m, hover distance (camera ~0.33 m from the rocket, a
 blind_distance: 0.07      # m, wrist depth expected to drop out below this standoff (848x480 min-Z 0.195 m
                           # minus the camera's 0.126 m to the jaw axis)
 lead: 0.05                # s, reference uses the estimate this far ahead (command delay)
-t_min: 0.8                # s, shortest move-in. Trial setting: lower to 0.6 once the close-check numbers are small
-t_max: 1.4                # s, longest move-in worth trying
+t_min: 1.2                # s, shortest move-in (SAFE START Dec 8 night; lower once it catches)
+t_max: 2.0                # s, longest move-in worth trying
 back_time: 0.6            # s to back off to hover after a skipped close / release
 swing_amplitude: 0.10     # m, MEASURE: half the side-to-side travel of the swings you will make
 line_length: 0.84         # m, MEASURE with a tape: rod tip to the middle of the rocket. Sets the swing period;
@@ -27,9 +27,9 @@ line_length: 0.84         # m, MEASURE with a tape: rod tip to the middle of the
 # --- controller (controller_v5.py) ---
 Kp: 3.3                   # 1/s = 1 / (2 x 0.15 s delay) (SIMC). Starting value
 Ki: 0.0                   # off; if used: Ki = Kp / (8 x 0.15 s) = 2.7 with conditional integration
-v_max: 0.8                # m/s tcp speed limit (rocket w A = 0.34 m/s at A 0.10 + the move-in)
-a_max: 4.0                # m/s^2
-max_joint_speed: 1.5      # rad/s per joint
+v_max: 0.35               # m/s tcp speed limit. SAFE START: 0.8 + 4 m/s^2 faulted the joints (C306A3)
+a_max: 1.0                # m/s^2 (rocket swing needs w^2 A = 0.9 at A 8 cm)
+max_joint_speed: 1.0      # rad/s per joint (lab 7 value)
 speed_slider: 1.0         # set ONCE at startup (fixed, never divided out). Use the value the lab allows; below 1
                           # the arm can only follow slower swings (lower swing_amplitude to match)
 min_speed_scaling: 0.9    # robot reports less (slider or its own safety slow-down): no new catch starts

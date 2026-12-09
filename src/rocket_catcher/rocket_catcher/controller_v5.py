@@ -34,7 +34,7 @@ def clip_norm(v, limit):
 
 
 class CartesianController:
-    def __init__(self, kp=3.3, kr=2.0, ki=0.0, tau_i=1.2, v_max=0.8, a_max=4.0, w_max=0.8, alpha_max=3.0, out_tau=0.05):
+    def __init__(self, kp=3.3, kr=2.0, ki=0.0, tau_i=1.2, v_max=0.35, a_max=1.0, w_max=0.5, alpha_max=1.5, out_tau=0.05):
         self.kp, self.kr, self.ki, self.tau_i = float(kp), float(kr), float(ki), float(tau_i)
         self.v_max, self.a_max, self.w_max = float(v_max), float(a_max), float(w_max)
         self.alpha_max = float(alpha_max)

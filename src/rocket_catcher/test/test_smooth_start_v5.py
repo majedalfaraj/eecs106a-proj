@@ -48,7 +48,7 @@ def test_tracking_starts_without_a_step():
         return _accel(vs, ws, states)
 
     def accel_old():
-        ctrl = CartesianController(w_max=1.0, alpha_max=1e9, out_tau=0.0)
+        ctrl = CartesianController(v_max=0.8, a_max=4.0, w_max=1.0, alpha_max=1e9, out_tau=0.0)
         _, vs, ws, states = run_core(exp_so3(np.array([0, 0, 0.3])) @ R_FACING, ctrl=ctrl, **OLD)
         return _accel(vs, ws, states)
 

@@ -320,7 +320,8 @@ class CatcherCore:
             why.append('no arm data')
         elif np.linalg.norm(self.p_ref - arm['p']) > self.cp.hover_tol:
             why.append(f'arm {100 * np.linalg.norm(self.p_ref - arm["p"]):.1f} cm off hover')
-        if self.dprof is None or not self.dprof.done(t) or self.fsm.time_in_state() < self.cp.settle_time:
+        if (self.dprof is None or not self.dprof.done(t) or self.fsm.time_in_state() < self.cp.settle_time
+                or self._blend is not None):
             why.append('settling at hover')
         if not self.gripper.is_open() or self.gripper.toggles_in_flight:
             why.append(f'jaws {self.gripper.state}')
