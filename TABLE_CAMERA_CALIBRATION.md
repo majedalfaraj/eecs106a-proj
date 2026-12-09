@@ -56,7 +56,7 @@ ros2 topic list
 ros2 run tf2_ros tf2_echo base_link camera_color_optical_frame
 ```
 
-Confirm these four topics are listed. Wait for `tf2_echo` to print transforms, then press **Ctrl-C** to stop the display.
+Confirm these four topics are listed. Wait for `tf2_echo` to print the wrist camera pose in `base_link`, then press **Ctrl-C** to stop the display. The calibration command below prints the table camera pose after collecting both tags.
 
 | Camera | Color image | CameraInfo |
 | --- | --- | --- |
@@ -90,13 +90,21 @@ T_base_from_table = T_base_from_wrist
 
 ## 5. Review the result
 
-After the script prints IDs 6 and 7, the sample count, and the output path, open the result:
+After the script prints IDs 6 and 7, the sample count, and the output path, look for **Measured table-camera pose** in Terminal 3. It shows the table optical frame, XYZ position in meters, XYZW quaternion, and the 4×4 transform that maps table camera points into `base_link`. The last column of that matrix contains the position in meters.
+
+To revisit the same pose and its sample spread, open the saved YAML.
 
 ```bash
 cat ~/table_camera_calibration.yaml
 ```
 
 Check that `parent_frame` is `base_link` and `child_frame` is the table color optical frame reported by its image header. The file includes translation in meters, quaternion in XYZW order, and the 4×4 transform. The spread fields report RMS and maximum variation about the mean pose in meters and degrees. Repeat with the board steady if the spread is large, and calibrate again if the table camera moves.
+
+### Show the calibrated table camera in RViz
+
+After a successful two-camera run, copy the line printed under **RViz command for the calibrated table camera** into a sourced terminal and leave it running. It publishes the calibrated pose as `table_camera_calibrated_preview` under `base_link`. The separate name lets it coexist with the RealSense frames.
+
+In RViz, set **Fixed Frame** to `base_link`, then check **TF → Frames → table_camera_calibrated_preview**. The axes show the measured table camera's optical pose. This is a static frame. If you move the table camera, stop the publisher, recalibrate, and run the new command.
 
 If the script times out, use its diagnostic to check tag visibility, each camera's image and `CameraInfo`, and wrist TF. If both tags are visible but no image pairs match, check whether the camera timestamps share a time base. If bringup reports no RealSense devices, check the cameras with `rs-enumerate-devices -s` before retrying. If a launch reports a NumPy/SciPy incompatibility, use the lab's system Python with `PYTHONNOUSERSITE=1` set in both the bringup and calibration terminals. A failed calibration leaves any previous YAML in place, so wait for the success message before using it.
 
@@ -121,4 +129,31 @@ export PYTHONNOUSERSITE=1
 /usr/bin/python3 tools/calibrate_table_camera.py --wrist-only-test --marker-size-m 0.2032
 ```
 
-The test prints the measured wrist-camera-from-ID-6 matrix and a simulated table pose in `base_link`. The simulated geometry uses an 8 mm face separation and a virtual ID 7 tag 0.65 m in front of the table camera. Results print to the terminal only.
+The test prints the measured wrist-camera-from-ID-6 matrix and a simulated table pose in `base_link`. The simulated geometry uses an 8 mm face separation and a virtual ID 7 tag 0.65 m in front of the table camera.
+
+### Show the optional test poses in RViz
+
+At the end of the test, look for the two lines starting with `ros2 run tf2_ros static_transform_publisher`. Copy the command for the frame you want into a sourced terminal. Use a separate terminal for each publisher if you want both frames. Leave the publishers running while you use RViz.
+
+| RViz frame | Pose shown |
+| --- | --- |
+| `wrist_tag_6_preview` | Measured ID 6 pose relative to the wrist camera from the first sample |
+| `synthetic_table_color_optical_frame` | Simulated table camera pose in `base_link` |
+
+Set **Fixed Frame** to `base_link` and enable the desired frame under **TF → Frames**. Use **Add → TF** if the display is missing. These commands show a static snapshot, so rerun the test and replace the publisher commands if you move the board or the camera.
+
+### Show the live ID 6 frame in RViz
+
+With wrist camera bringup running, open a separate terminal with the Lab 7 workspace sourced. Start its ArUco tracker. The Lab 7 tracker uses a 150 mm side length for ID 6.
+
+```bash
+PYTHONNOUSERSITE=1 ros2 launch ros2_aruco aruco_recognition.launch.py
+```
+
+Hold the 150 mm ID 6 tag in the wrist camera's view. The tracker publishes `ar_marker_6` under `camera_color_optical_frame`. To verify the frame from another sourced terminal, run:
+
+```bash
+ros2 run tf2_ros tf2_echo camera_color_optical_frame ar_marker_6
+```
+
+In RViz, set **Fixed Frame** to `base_link` and expand **TF → Frames → ar_marker_6** to enable its axes. If there is no TF display, add one with **Add → TF**. Leave the tracker running while you view the tag.

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
+import shlex
 import sys
 import tempfile
 import time
@@ -24,6 +25,7 @@ WRIST_COLOR = "/camera/camera/color"
 TABLE_COLOR = "/tripod/tripod/color"
 TF_WAIT_S = 0.5
 SAMPLE_TABLE_FRAME = "synthetic_table_color_optical_frame"
+CALIBRATED_TABLE_PREVIEW_FRAME = "table_camera_calibrated_preview"
 
 
 def arguments():
@@ -358,9 +360,19 @@ def write_result(output, result):
             temporary.unlink(missing_ok=True)
 
 
+def static_preview_command(parent, child, translation, quaternion):
+    command = ["ros2", "run", "tf2_ros", "static_transform_publisher",
+               "--frame-id", parent, "--child-frame-id", child]
+    for flag, value in zip(("x", "y", "z", "qx", "qy", "qz", "qw"), (*translation, *quaternion)):
+        command.extend((f"--{flag}", f"{value:.12g}"))
+    command.extend(("--ros-args", "-r", f"__node:=publish_{child}"))
+    return shlex.join(command)
+
+
 def main():
     try:
         args = arguments()
+        import numpy as np
         from scipy.spatial.transform import Rotation
 
         tag6_from_tag7 = transform(Rotation.from_quat(args.tag6_from_tag7_xyzw).as_matrix(),
@@ -372,8 +384,6 @@ def main():
         child_frame, samples, wrist_observation = collect(args, tag6_from_tag7, sample_table_from_tag7)
         result = summarize(child_frame, samples)
         if args.wrist_only_test:
-            import numpy as np
-
             print(f"Wrist-only test with ID {WRIST_ID} and synthetic table geometry.")
             for label, matrix in (
                 (f"Measured {wrist_observation.frame} <- tag_{WRIST_ID} (first sample)",
@@ -386,6 +396,14 @@ def main():
             print("Simulated table-camera position in base_link (m): "
                   f"{np.array2string(np.asarray(result['translation_xyz_m']), precision=6)}")
             print(f"Samples: {len(samples)}. Translations are in meters.")
+            wrist_pose = wrist_observation.camera_from_tag
+            print("RViz snapshot command for measured ID 6:")
+            print(static_preview_command(wrist_observation.frame, "wrist_tag_6_preview",
+                                         wrist_pose[:3, 3],
+                                         Rotation.from_matrix(wrist_pose[:3, :3]).as_quat()))
+            print("RViz snapshot command for simulated table camera:")
+            print(static_preview_command(BASE_FRAME, child_frame, result["translation_xyz_m"],
+                                         result["rotation_xyzw"]))
             return 0
         output = args.output.expanduser()
         write_result(output, result)
@@ -397,8 +415,16 @@ def main():
         print(f"Calibration failed: {exc or 'interrupted'}", file=sys.stderr)
         return 1
     print(f"Detected IDs {WRIST_ID} and {TABLE_ID}. Wrote {len(samples)} samples to {output}.")
+    print(f"Measured table-camera pose ({BASE_FRAME} <- {child_frame})")
+    print(f"Translation XYZ (m): {np.array2string(np.asarray(result['translation_xyz_m']), precision=6)}")
+    print(f"Rotation quaternion XYZW: {np.array2string(np.asarray(result['rotation_xyzw']), precision=6)}")
+    print(f"4x4 transform (translations in meters):\n"
+          f"{np.array2string(np.asarray(result['matrix_4x4']), precision=6, suppress_small=True)}")
     print(f"RMS spread: {result['translation_spread_m']['rms']:.4f} m, "
           f"{result['rotation_spread_deg']['rms']:.3f} deg.")
+    print("RViz command for the calibrated table camera:")
+    print(static_preview_command(BASE_FRAME, CALIBRATED_TABLE_PREVIEW_FRAME,
+                                 result["translation_xyz_m"], result["rotation_xyzw"]))
     return 0
 
 
