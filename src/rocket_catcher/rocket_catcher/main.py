@@ -551,7 +551,7 @@ def make_parser():
     p.add_argument('--jaw_open_width', type=float, default=0.085)
     p.add_argument('--finger_width', type=float, default=0.022)
     p.add_argument('--min_overlap', type=float, default=0.010)
-    p.add_argument('--depth_in', type=float, default=0.060)
+    p.add_argument('--depth_in', type=float, default=1.0)
     p.add_argument('--depth_out', type=float, default=0.019)
     p.add_argument('--calib_error', type=float, default=0.010)
     p.add_argument('--tilt_max', type=float, default=20.0)

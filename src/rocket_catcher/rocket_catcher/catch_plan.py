@@ -188,7 +188,8 @@ class CloseParams:
     rocket_diameter: float = 0.0286
     finger_width: float = 0.022     # m, pad size along the rocket. MEASURE
     min_overlap: float = 0.010      # m of pad that must be on the rocket
-    depth_in: float = 0.060         # m the rocket may sit past the pad centre toward the palm (pushing it is fine)
+    depth_in: float = 1.0           # m the rocket may sit past the pad centre: no limit, the palm stops it (lab Dec 9:
+                                    # a centred rocket read 6.7 cm 'deep' after the push and the close was skipped; was 0.06)
     depth_out: float = 0.019        # m it may sit short of the pad centre (half the pad length). MEASURE
     calib_error: float = 0.010      # m, camera + TCP calibration error (bound). MEASURE
     timing_jitter: float = 0.05     # s, spread of t_c and of the command delay

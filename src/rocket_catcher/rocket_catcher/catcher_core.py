@@ -95,7 +95,7 @@ class CoreParams:
     max_start_turn_deg: float = 60.0   # deg, larger turns to the grasp orientation are refused
     hover_deadband: float = 0.01       # m, TRACK: position error below this is not chased (detection noise)
     hover_ff_deadband: float = 0.05    # m/s, TRACK: estimated rocket speed below this is not fed forward
-    push_through: float = 0.05       # m, the push ends this far PAST the jaw centre (lab Dec 8: it stopped
+    push_through: float = 0.08       # m (0.05 until Dec 9 sim: 0.08 + no depth limit = fewest skips), the push ends this far PAST the jaw centre (lab Dec 8: it stopped
                                        # ~1 inch short and closed on air; jaw opening assumed 5 cm deep)
     push_speed: float = 0.08         # m/s faster than the rocket at the jaw centre and after it (palm push)
     close_lead: float = 0.0          # (unused since Dec 9: see close_depth)
