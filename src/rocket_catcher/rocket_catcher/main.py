@@ -406,10 +406,16 @@ class RocketCatcherV5(Node):
             self.core.gripper.state = 'open'
             return
         if state is None:
-            log.warn(f'--pose: jaw state unknown (no {GRIPPER_STATE_FILE} yet): NOT toggling. If they are closed: '
-                     'ros2 service call /toggle_gripper std_srvs/srv/Trigger')
-            return
-        log.info(f'--pose: jaws closed (last state main sent{age}): opening (one toggle)')
+            ans = ''
+            if sys.stdin is not None and sys.stdin.isatty():
+                ans = input(f'--pose: jaw state unknown (no {GRIPPER_STATE_FILE} yet). '
+                            'Are the jaws CLOSED? y = open them, Enter = leave them: ').strip().lower()
+            if ans not in ('y', 'yes'):
+                log.warn('--pose: jaw state unknown: NOT toggling. If they are closed: '
+                         'ros2 service call /toggle_gripper std_srvs/srv/Trigger')
+                return
+        log.info(f'--pose: jaws closed ({"you said so" if state is None else "last state main sent" + age}): '
+                 'opening (one toggle)')
         ok, msg = self._toggle_sync()
         if ok and jaw_word(msg) == 'closed':       # the record was wrong: they were open and just closed
             log.warn(f'--pose: gripper says {msg!r}: they were open, toggling back')
