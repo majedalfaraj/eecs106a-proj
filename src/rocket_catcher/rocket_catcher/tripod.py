@@ -13,11 +13,13 @@ R and t follow from least squares.
    problem, ASSUMPTION: not course material, the course has rotations and least squares but not this
    solution) inside RANSAC so wrong detections are left out (robust_fit), and accept only a well-spread,
    accurate fit.
-2. Approach fallback (main.py): TripodFallback learns the offset b between the two cameras while hovering
-   (TRACK), freezes it when the arm goes in, and in APPROACH / CLAMP feeds tripod points + b only when the
-   wrist camera has lost the rocket (newest wrist point older than `after`). Everywhere else the tripod is
-   ignored: the wrist camera alone steers TRACK, and from VERIFY on the tripod would see the rocket held in
-   the gripper and make the arm chase itself.
+   With the two-sided ArUco board (tools/calibrate_table_camera.py) the pose comes from its YAML instead
+   (load_board_calibration) and the rocket pairs only check it.
+2. Approach (main.py): TripodFallback learns the offset b between the two cameras while hovering (TRACK),
+   freezes it when the arm goes in, and in APPROACH / CLAMP either fills in when the wrist camera lost the
+   rocket ('fallback') or steers the close end of the approach ('handover', see the class). Everywhere else
+   the tripod is ignored: the wrist camera alone steers TRACK, and from VERIFY on the tripod would see the
+   rocket held in the gripper and make the arm chase itself.
 """
 from dataclasses import dataclass, field
 
@@ -161,6 +163,48 @@ def still_valid(R, t, p_t, p_b, params=CalibParams()):
     return err <= params.check_max, err
 
 
+def quat_xyzw_to_rot(q):
+    """Unit quaternion (x, y, z, w) -> rotation matrix."""
+    x, y, z, w = np.asarray(q, dtype=float) / np.linalg.norm(q)
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+@dataclass
+class BoardCalibration:
+    g_base_cam: np.ndarray        # 4x4, points in `frame` -> base_link
+    frame: str                    # the table camera frame the pose is for (its colour optical frame)
+    text: str                     # one line for the log (spread, sample count)
+
+
+def load_board_calibration(path):
+    """The table-camera pose written by tools/calibrate_table_camera.py (two-sided ArUco board):
+    parent_frame base_link, child_frame = the camera's colour optical frame, translation_xyz_m, rotation_xyzw,
+    sample_count and the sample spread. Raises ValueError with the reason if the file is not usable."""
+    import yaml
+    with open(path) as f:
+        d = yaml.safe_load(f)
+    if not isinstance(d, dict):
+        raise ValueError('not a YAML mapping')
+    if d.get('parent_frame') != 'base_link':
+        raise ValueError(f"parent_frame is {d.get('parent_frame')!r}, expected 'base_link'")
+    try:
+        frame = str(d['child_frame'])
+        t = np.asarray(d['translation_xyz_m'], dtype=float).reshape(3)
+        q = np.asarray(d['rotation_xyzw'], dtype=float).reshape(4)
+    except (KeyError, TypeError, ValueError) as e:
+        raise ValueError(f'missing or bad field: {e}') from None
+    if not frame or not np.all(np.isfinite(t)) or not np.all(np.isfinite(q)) or np.linalg.norm(q) < 1e-6:
+        raise ValueError('empty frame or non-finite pose')
+    g = np.eye(4)
+    g[:3, :3], g[:3, 3] = quat_xyzw_to_rot(q), t
+    ts, rs = d.get('translation_spread_m') or {}, d.get('rotation_spread_deg') or {}
+    text = (f"{d.get('sample_count', '?')} samples, spread {100 * float(ts.get('rms', float('nan'))):.1f} cm / "
+            f"{float(rs.get('rms', float('nan'))):.1f} deg rms")
+    return BoardCalibration(g, frame, text)
+
+
 def rot_to_quat_xyzw(R):
     """Rotation matrix -> unit quaternion (x, y, z, w) for a TransformStamped."""
     R = np.asarray(R, dtype=float)
@@ -175,22 +219,68 @@ def rot_to_quat_xyzw(R):
     return q / np.linalg.norm(q)
 
 
-# ---------------------------------------------------------------------------- approach fallback
+class BoardHealth:
+    """Checks a board calibration against the rocket: the median distance between wrist and tripod points
+    (pairs at the same stamp) must not stay above `limit` for `hold` s. Only checks, never refits: a wrong
+    but confident calibration is worse than none."""
+
+    def __init__(self, limit=0.04, hold=5.0, window=40):
+        self.limit, self.hold, self.window = limit, hold, window
+        self.bad_since = None
+        self.error = float('nan')
+
+    def reset(self):
+        self.bad_since, self.error = None, float('nan')
+
+    def update(self, t, g_base_cam, p_cam, p_base):
+        """Feed all recent pairs (tripod-frame points, wrist base_link points) at time t. True = still OK."""
+        if len(p_cam) < self.window:
+            return True
+        p_cam = np.asarray(p_cam[-self.window:], dtype=float)
+        moved = p_cam @ g_base_cam[:3, :3].T + g_base_cam[:3, 3]
+        self.error = float(np.median(np.linalg.norm(np.asarray(p_base[-self.window:], dtype=float) - moved, axis=1)))
+        if self.error <= self.limit:
+            self.bad_since = None
+            return True
+        if self.bad_since is None:
+            self.bad_since = float(t)
+        return float(t) - self.bad_since < self.hold
+
+
+# ---------------------------------------------------------------------------- approach fallback / handover
+TRIPOD_MODES = ('off', 'fallback', 'handover')
+
+
 @dataclass
 class FallbackParams:
-    after: float = 0.15            # s, use the tripod only when the newest wrist point is older than this
+    after: float = 0.15            # s, fallback: use the tripod only when the newest wrist point is older than this
     offset_window: float = 1.0     # s of TRACK pairs the offset b is the median of
     offset_max: float = 0.05       # m, a larger offset means a bad calibration: no tripod for that try
     pair_dt: float = 0.03          # s, a wrist and a tripod point closer in time than this make a pair
     min_pairs: int = 5             # pairs needed for an offset
+    mode: str = 'handover'         # off | fallback | handover (see TripodFallback)
+    handover: float = 0.10         # m, standoff below which the tripod steers (handover mode)
+    fresh: float = 0.10            # s, a tripod point older than this does not hold the handover
+    max_step: float = 0.03         # m, largest distance a fed tripod point may be from the estimator's prediction:
+                                   # farther points are pulled in to this, so one bad frame nudges the arm
 
 
 class TripodFallback:
-    """Decides, per tripod point (already in base_link), whether main feeds it to the estimator.
+    """Decides, per tripod point (already in base_link), whether main feeds it to the estimator, and whether
+    main still feeds wrist points.
 
-    b = median over the last offset_window s of TRACK of (wrist point - tripod point): it removes what is
-    left of the calibration error, so the target does not jump when the source switches. It is frozen while
-    the arm goes in (the wrist camera is then too close to be trusted for it)."""
+    TRACK: wrist only. Tripod points only pair with wrist points to learn b = median over the last
+    offset_window s of (wrist point - tripod point): what is left of the calibration error (and of the two
+    cameras seeing different sides of the rocket), so the target does not jump when the source switches.
+    b is frozen when the arm starts going in.
+
+    APPROACH / CLAMP, mode 'fallback': tripod + b is fed only while the newest wrist point is older than `after`.
+    APPROACH below the `handover` standoff, and CLAMP, mode 'handover': the tripod steers. Tripod + b is fed and
+    wrist points are dropped (the wrist camera is then closer than its minimum range and partly off the rocket),
+    as long as tripod points keep coming (newest no older than `fresh`); otherwise wrist points are used again,
+    and without either, main's reference dead-reckons as before.
+    Every fed tripod point is kept within max_step of the estimator's prediction at its stamp.
+    VERIFY onward: the tripod never steers (it would see the rocket held in the gripper)."""
 
     def __init__(self, params=FallbackParams()):
         self.p = params
@@ -199,19 +289,29 @@ class TripodFallback:
         self.offset = None            # frozen b for this approach, or None
         self.note = 'no tripod points yet'
         self.used = 0                 # tripod points fed in this approach
+        self.standoff = float('inf')  # current approach standoff (main sets it every tick)
+        self.last_tripod_t = None     # stamp of the newest tripod point in APPROACH / CLAMP
+        self.last_fed_t = None        # stamp of the newest tripod point fed to the estimator
+        self.handover_standoff = None # standoff when the tripod first steered in this approach
 
     def add_wrist(self, t, p):
         self.last_wrist = (float(t), np.asarray(p, dtype=float))
+
+    def set_standoff(self, d):
+        self.standoff = float(d) if d is not None and np.isfinite(d) else float('inf')
 
     def set_mode(self, mode, previous):
         """Freeze b when the arm starts going in; forget it when the try ends."""
         if mode == 'APPROACH' and previous != 'APPROACH':
             self.offset = self.current_offset()
             self.used = 0
+            self.last_tripod_t = None
+            self.handover_standoff = None
             self.note = ('offset ' + ('none' if self.offset is None else
                                      f'{100 * np.linalg.norm(self.offset):.1f} cm') + ' frozen for the approach')
         elif mode not in ('APPROACH', 'CLAMP'):
             self.offset = None
+            self.last_tripod_t = None
 
     def current_offset(self):
         if len(self.pairs) < self.p.min_pairs:
@@ -219,8 +319,32 @@ class TripodFallback:
         b = np.median(np.array([d for _, d in self.pairs]), axis=0)
         return b if np.linalg.norm(b) <= self.p.offset_max else None
 
-    def add_tripod(self, t, p, mode):
-        """Tripod point p (base_link) at time t. Returns the point to feed main's estimator, or None."""
+    def in_handover(self, mode):
+        """Handover mode, going in, with an offset, and close enough (or clamping)."""
+        return (self.p.mode == 'handover' and mode in ('APPROACH', 'CLAMP') and self.offset is not None
+                and (mode == 'CLAMP' or self.standoff <= self.p.handover))
+
+    def wrist_allowed(self, t, mode):
+        """False while the tripod steers: handover and a tripod point no older than `fresh` at time t."""
+        if not self.in_handover(mode) or self.last_tripod_t is None:
+            return True
+        return float(t) - self.last_tripod_t > self.p.fresh
+
+    def source(self, t, window=0.2):
+        """'tripod' if a tripod point was fed in the last `window` s, else 'wrist'."""
+        return 'tripod' if self.last_fed_t is not None and 0.0 <= float(t) - self.last_fed_t <= window else 'wrist'
+
+    def _clip(self, q, pred):
+        if pred is None:
+            return q
+        pred = np.asarray(pred, dtype=float)
+        d = q - pred
+        n = float(np.linalg.norm(d))
+        return q if n <= self.p.max_step else pred + d * (self.p.max_step / n)
+
+    def add_tripod(self, t, p, mode, pred=None):
+        """Tripod point p (base_link) at time t; pred = the estimator's position at t (or None).
+        Returns the point to feed main's estimator, or None."""
         t = float(t)
         p = np.asarray(p, dtype=float)
         if mode == 'TRACK':
@@ -228,9 +352,14 @@ class TripodFallback:
                 self.pairs.append((t, self.last_wrist[1] - p))
             self.pairs = [(tp, d) for tp, d in self.pairs if tp > t - self.p.offset_window]
             return None
-        if mode not in ('APPROACH', 'CLAMP') or self.offset is None:
+        if self.p.mode == 'off' or mode not in ('APPROACH', 'CLAMP') or self.offset is None:
             return None
-        if self.last_wrist is not None and t - self.last_wrist[0] <= self.p.after:
-            return None                                   # wrist camera still sees it: wrist only
+        self.last_tripod_t = t
+        if not self.in_handover(mode):
+            if self.last_wrist is not None and t - self.last_wrist[0] <= self.p.after:
+                return None                               # wrist camera still sees it: wrist only
+        elif self.handover_standoff is None:
+            self.handover_standoff = self.standoff
         self.used += 1
-        return p + self.offset
+        self.last_fed_t = t
+        return self._clip(p + self.offset, pred)

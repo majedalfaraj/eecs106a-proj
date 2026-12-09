@@ -1,5 +1,14 @@
-"""calibrate_tripod: finds where the tripod camera is, by itself, every session (started by bringup
-with tripod:=true). No tape measure, no poses to type in.
+"""calibrate_tripod: knows where the tripod (table) camera is in base_link (started by bringup with tripod:=true).
+
+Two sources, the board file first:
+1. Board calibration (tools/calibrate_table_camera.py, two-sided ArUco board): its YAML, by default
+   ~/table_camera_calibration.yaml (parameter calibration_file), gives base_link <- the camera's colour optical
+   frame. This node chains in colour <- depth from the RealSense's own TF (the tripod's rocket points are in
+   its depth frame, ~1.5 cm away) and uses it at once. The file is checked every second and reloaded when it
+   changes, so running the board script while bringup is up is enough: no restart. The rocket pairs below
+   then only CHECK it (median wrist-vs-tripod distance; above board_check_max for board_check_hold s = tripod
+   off until the board calibration is rerun). They never refit it.
+2. No board file: the self-calibration from the rocket below.
 
 How: the wrist camera already gives the rocket in base_link (/rocket_pose, through forward kinematics and
 the lab 7 camera mount). The tripod's own perception node gives the same rocket in the tripod camera frame
@@ -24,6 +33,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.time import Time
 from geometry_msgs.msg import PointStamped, TransformStamped
+from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener, TransformException
 from tf2_ros.static_transform_broadcaster import StaticTransformBroadcaster
 
@@ -46,6 +56,15 @@ class TripodCalibrator(Node):
             rms_max=float(self.declare_parameter('rms_max', 0.02).value),
             check_max=float(self.declare_parameter('check_max', 0.03).value))
         self.max_pairs = int(self.declare_parameter('max_pairs', 400).value)
+        self.board_file = os.path.expanduser(self.declare_parameter(
+            'calibration_file', '~/table_camera_calibration.yaml').value)
+        self.health = tp.BoardHealth(limit=float(self.declare_parameter('board_check_max', 0.04).value),
+                                     hold=float(self.declare_parameter('board_check_hold', 5.0).value))
+        self.board = None                         # tp.BoardCalibration from the board file
+        self.board_mtime = None
+        self.board_ok = True                      # False after the health check failed (until the file changes)
+        self.board_wait = ''                      # why the board pose is not applied yet
+        self.reports = 0
 
         self.wrist_t, self.wrist_p = [], []       # recent wrist track (base_link)
         self.pairs_t, self.pairs_b = [], []       # tripod frame point, wrist point at the same stamp
@@ -60,10 +79,68 @@ class TripodCalibrator(Node):
         self.tf_broadcaster = StaticTransformBroadcaster(self)
         self.create_subscription(PointStamped, self.wrist_topic, self.wrist_callback, 10)
         self.create_subscription(PointStamped, self.tripod_topic, self.tripod_callback, 10)
+        # main's state: pairs only while hovering (SEARCH / TRACK), stopped, or without main. Going in, the wrist camera is
+        # closer than its minimum range, and in HOLD it sees the rocket in the jaws: those points are biased
+        self.catcher_state = ''
+        self.create_subscription(String, '/catcher/state', lambda m: setattr(self, 'catcher_state', m.data), 10)
         self.out_pub = self.create_publisher(PointStamped, self.out_topic, 10)
         self.create_timer(2.0, self.report)
-        self.get_logger().info('Tripod calibration: move the rocket around (left-right AND up-down) where both '
-                               'cameras see it, until "TRIPOD CALIBRATED" shows up')
+        self.create_timer(1.0, self.check_board_file)
+        if os.path.isfile(self.board_file):
+            self.get_logger().info(f'Tripod: using the board calibration {self.board_file}')
+        else:
+            self.get_logger().info(f'Tripod: no board calibration at {self.board_file} (run '
+                                   'tools/calibrate_table_camera.py; it is picked up without a restart). Until '
+                                   'then: move the rocket around (left-right AND up-down) where both cameras see '
+                                   'it, until "TRIPOD CALIBRATED" shows up')
+        self.check_board_file()
+
+    # ------------------------------------------------------------------ board calibration
+    def check_board_file(self):
+        """Load the board YAML when it appears or changes."""
+        try:
+            mtime = os.path.getmtime(self.board_file)
+        except OSError:
+            return
+        if mtime == self.board_mtime:
+            if self.board is not None and self.calib is None and self.board_ok:
+                self.apply_board()
+            return
+        self.board_mtime = mtime
+        try:
+            board = tp.load_board_calibration(self.board_file)
+        except (OSError, ValueError) as e:
+            self.get_logger().error(f'Board calibration {self.board_file} not usable: {e}')
+            return
+        self.board, self.board_ok, self.calib = board, True, None
+        self.health.reset()
+        self.pairs_t, self.pairs_b = [], []          # pairs from before belong to the old pose
+        date = time.strftime('%Y-%m-%d %H:%M', time.localtime(mtime))
+        self.get_logger().info(f'Loaded board calibration from {self.board_file} ({date}, {board.text}), '
+                               f'pose of {board.frame}')
+        self.apply_board()
+
+    def apply_board(self):
+        """base_link <- cloud frame = (base_link <- colour optical, from the file) (colour <- cloud, from TF)."""
+        if not self.cloud_frame:
+            self.board_wait = 'waiting for a first tripod detection (to know its point frame)'
+            return
+        g_color_cloud = np.eye(4)
+        if self.board.frame != self.cloud_frame:
+            try:
+                tf = self.tf_buffer.lookup_transform(self.board.frame, self.cloud_frame, Time())
+            except TransformException as e:
+                self.board_wait = f'no TF {self.board.frame} <- {self.cloud_frame} yet ({e})'
+                return
+            r, q = tf.transform.translation, tf.transform.rotation
+            g_color_cloud[:3, :3] = quat_to_rot(q.x, q.y, q.z, q.w)
+            g_color_cloud[:3, 3] = [r.x, r.y, r.z]
+        g = self.board.g_base_cam @ g_color_cloud
+        self.calib = tp.CalibResult(True, 'board calibration', g[:3, :3], g[:3, 3])
+        self.board_wait = ''
+        self.get_logger().info(f'TRIPOD CALIBRATED from the board: tripod camera at ({g[0, 3]:.2f}, {g[1, 3]:.2f}, '
+                               f'{g[2, 3]:.2f}) m in base_link. Checking it against the wrist camera while it tracks')
+        self.publish_tf(self.calib)
 
     @staticmethod
     def stamp(msg):
@@ -95,12 +172,17 @@ class TripodCalibrator(Node):
 
         self.pending.append((t, p_t))
         self.pair_pending()
+        if self.board is not None and self.calib is None and self.board_ok and self.board_wait:
+            self.apply_board()
 
     def pair_pending(self):
         """Pair each tripod point with the wrist track at its stamp, once the wrist track has reached it
         (the two cameras' messages arrive in any order)."""
         if not self.wrist_t:
             del self.pending[:-30]
+            return
+        if self.board is not None and self.calib is None and not self.board_ok:
+            self.pending = []                                  # board check failed: nothing to do until it changes
             return
         t_last = self.wrist_t[-1]
         waiting = []
@@ -110,7 +192,7 @@ class TripodCalibrator(Node):
                     waiting.append((t, p_t))
                 continue
             p_b = tp.interpolate_track(self.wrist_t, self.wrist_p, t)
-            if p_b is not None:
+            if p_b is not None and self.catcher_state in ('', 'SEARCH', 'TRACK', 'STOP'):
                 self.add_pair(p_t, p_b)
         self.pending = waiting
 
@@ -120,6 +202,18 @@ class TripodCalibrator(Node):
         del self.pairs_t[:-self.max_pairs]
         del self.pairs_b[:-self.max_pairs]
 
+        if self.board is not None:                             # board mode: check only, never refit
+            if self.calib is not None:
+                g = np.eye(4)
+                g[:3, :3], g[:3, 3] = self.calib.R, self.calib.t
+                now = time.monotonic()
+                if not self.health.update(now, g, self.pairs_t, self.pairs_b):
+                    self.get_logger().error(
+                        f'Board calibration disagrees with the wrist camera by {100 * self.health.error:.1f} cm '
+                        f'for {self.health.hold:.0f} s (table camera moved, or wrong board values?): tripod OFF. '
+                        'Rerun tools/calibrate_table_camera.py; it is picked up without a restart')
+                    self.calib, self.board_ok = None, False
+            return
         if self.calib is not None:
             ok, err = tp.still_valid(self.calib.R, self.calib.t, np.array(self.pairs_t), np.array(self.pairs_b),
                                      self.params)
@@ -183,6 +277,14 @@ class TripodCalibrator(Node):
             self.get_logger().warn(f'Could not save {self.save_file}: {e}')
 
     def report(self):
+        self.reports += 1
+        if self.board is not None:
+            if self.calib is not None and self.reports % 5 == 0 and np.isfinite(self.health.error):
+                self.get_logger().info(f'board calibration: wrist vs tripod {100 * self.health.error:.1f} cm '
+                                       f'(median of the last {self.health.window} pairs)')
+            elif self.calib is None and self.board_ok and self.board_wait:
+                self.get_logger().info(f'Board calibration loaded, not applied yet: {self.board_wait}')
+            return
         if self.calib is not None:
             return
         res = self.last_result

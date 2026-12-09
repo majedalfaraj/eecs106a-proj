@@ -67,6 +67,10 @@ max_stamp_skew: 0.2       # s, warn when a detection is older than this when it 
 tripod: 1                 # 1 = when going in (APPROACH / CLAMP), fill in with tripod points while the wrist camera has lost the rocket
 tripod_after: 0.15        # s, the tripod fills in only when the newest wrist point is older than this (simulation value)
 tripod_offset_max: 0.05   # m, wrist-vs-tripod offset learned while hovering; larger = bad calibration, tripod skipped that try
+tripod_mode: handover     # off | fallback (only when the wrist lost the rocket) | handover (tripod steers the close end)
+tripod_handover: 0.10     # m, approach standoff below which the tripod steers (handover). Tune from the lab test
+tripod_fresh: 0.10        # s, the tripod keeps steering only while its newest point is younger than this
+tripod_max_step: 0.03     # m, a tripod point farther than this from the estimate is pulled in (one bad frame = a nudge)
 
 # --- controller (lab 7) ---
 max_joint_speed: 1.5      # rad/s, cap on each joint speed command (lab 7: 1.0; UR7e hardware ~3). Raise in steps

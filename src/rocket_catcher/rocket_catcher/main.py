@@ -107,8 +107,12 @@ class RocketCatcher(Node):
         # every processed frame, empty on a miss: the denominator of the detection rate
         self.create_subscription(PointCloud2, '/rocket_points', self.frame_callback, 10)
         # tripod camera (bringup tripod:=true): its rocket point in base_link from calibrate_tripod, used only
-        # in APPROACH / CLAMP when the wrist camera has lost the rocket (tripod.TripodFallback)
-        self.tripod = TripodFallback(FallbackParams(after=args.tripod_after, offset_max=args.tripod_offset_max))
+        # in APPROACH / CLAMP: fills in when the wrist camera lost the rocket, and with tripod_mode handover it
+        # steers the last tripod_handover m of the approach and the close (tripod.TripodFallback)
+        self.tripod = TripodFallback(FallbackParams(after=args.tripod_after, offset_max=args.tripod_offset_max,
+                                                    mode=args.tripod_mode if args.tripod else 'off',
+                                                    handover=args.tripod_handover, fresh=args.tripod_fresh,
+                                                    max_step=args.tripod_max_step))
         if args.tripod:
             self.create_subscription(PointStamped, '/tripod/rocket_pose_base', self.tripod_callback, 10)
         self._tripod_seen = False
@@ -210,9 +214,11 @@ class RocketCatcher(Node):
         t = t_arrival if self._use_arrival else t_stamp
         p = np.array([msg.point.x, msg.point.y, msg.point.z])
         axis = self.last_axis[1] if (self.last_axis is not None and abs(self.last_axis[0] - t_stamp) < 1e-6) else None
-        self.estimator.add_measurement(t, p, axis)
-        self.measurements.append((t, p))
         self.tripod.add_wrist(t, p)
+        self.measurements.append((t, p))
+        if not self.tripod.wrist_allowed(t, self.fsm.state):
+            return                  # the tripod steers the close end of the approach (tripod_mode handover)
+        self.estimator.add_measurement(t, p, axis)
 
     def tripod_callback(self, msg):
         """Tripod point (base_link): only fed to the estimator in APPROACH / CLAMP when the wrist lost it."""
@@ -223,7 +229,9 @@ class RocketCatcher(Node):
         t = rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
         if self._use_arrival:
             t = self.get_clock().now().nanoseconds * 1e-9
-        p = self.tripod.add_tripod(t, [msg.point.x, msg.point.y, msg.point.z], self.fsm.state)
+        pred = self.estimator.predict_ahead(t, -self.estimator.p.latency_tau)   # estimate at the point's stamp
+        p = self.tripod.add_tripod(t, [msg.point.x, msg.point.y, msg.point.z], self.fsm.state,
+                                   None if pred is None else pred[0])
         if p is not None:
             self.estimator.add_measurement(t, p, None)
 
@@ -607,7 +615,9 @@ class RocketCatcher(Node):
                     if dst == APPROACH and self.args.tripod and self._tripod_seen:
                         self.get_logger().info(f'Tripod: {self.tripod.note}')
                     if src in (APPROACH, CLAMP) and dst not in (APPROACH, CLAMP) and self.tripod.used:
-                        self.get_logger().info(f'Tripod filled in {self.tripod.used} points on that approach')
+                        hs = self.tripod.handover_standoff
+                        self.get_logger().info(f'Tripod fed {self.tripod.used} points on that approach' +
+                                               ('' if hs is None else f', steering from {100 * hs:.0f} cm out'))
                     if not (src in FOLLOW_MODES and dst in FOLLOW_MODES):
                         eta = None                  # drop the PID history (lab 7 phase 2), but keep it from
                                                     # TRACK into APPROACH / CLAMP / VERIFY: same moving target
@@ -635,6 +645,7 @@ class RocketCatcher(Node):
 
             # ---- reference -> wrist goal -> lab 7 controller
             self.ref = self.grasp_ref.update(t, self.fsm.reference_mode(), rocket.as_dict(), tcp_pose=g_tcp)
+            self.tripod.set_standoff(self.ref.get('standoff'))
             if not self.ref['active']:
                 self.send_zero()
                 eta = None
@@ -663,7 +674,7 @@ class RocketCatcher(Node):
                     f'{"ok" if rocket.valid else "--"} rate {rocket.detection_rate:.2f} age {min(rocket.measurement_age, 9.9):.2f}s '
                     f'| standoff {self.ref["standoff"]:.3f} | ready {r["ready"]} score {r["score"]:.2f} '
                     f'fail {r["failed"]} | |eta| {np.linalg.norm(eta):.3f} | max|qdot| {np.max(np.abs(self.last_joint_speeds)):.2f} '
-                    f'| gripper {self.gripper.state} | model {self._model_text()}')
+                    f'| gripper {self.gripper.state} | model {self._model_text()} | src {self.tripod.source(t)}')
 
         self.send_zero()
         self.get_logger().info(self.fsm.stats_text())
@@ -803,6 +814,15 @@ def make_parser():
     parser.add_argument('--tripod', type=int, default=1, choices=[0, 1],
                         help='1: use the tripod camera (bringup tripod:=true) when the wrist camera loses the rocket '
                              'during APPROACH / CLAMP; 0: wrist camera only. No effect without the tripod running')
+    parser.add_argument('--tripod_mode', type=str, default='handover', choices=['off', 'fallback', 'handover'],
+                        help="off | fallback (tripod only when the wrist camera lost the rocket) | handover (the "
+                             "tripod also steers below --tripod_handover and during the close)")
+    parser.add_argument('--tripod_handover', type=float, default=0.10,
+                        help='m, approach standoff below which the tripod steers (tripod_mode handover)')
+    parser.add_argument('--tripod_fresh', type=float, default=0.10,
+                        help='s, the tripod keeps steering only while its newest point is younger than this')
+    parser.add_argument('--tripod_max_step', type=float, default=0.03,
+                        help="m, a tripod point farther than this from the estimate is pulled in to this distance")
     parser.add_argument('--tripod_after', type=float, default=0.15,
                         help='s, the tripod fills in only when the newest wrist point is older than this')
     parser.add_argument('--tripod_offset_max', type=float, default=0.05,

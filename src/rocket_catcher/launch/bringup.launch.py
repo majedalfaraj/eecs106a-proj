@@ -125,8 +125,11 @@ def camera_actions(context):
                      # /tripod/detection_image: what the tripod thinks is the rocket, drawn on its picture
                      'debug_image': True, 'image_topic': '/tripod/tripod/color/image_raw',
                      'camera_info_topic': '/tripod/tripod/color/camera_info'}]))
+    # calibrate_tripod: the board calibration file (tools/calibrate_table_camera.py) if there is one, picked up
+    # again whenever it changes; else self-calibration from the rocket
     actions.append(Node(package='rocket_catcher', executable='calibrate_tripod', name='calibrate_tripod',
-                        output='screen'))
+                        output='screen',
+                        parameters=[{'calibration_file': os.path.expanduser(arg('calibration_file'))}]))
     return actions
 
 
@@ -163,6 +166,8 @@ def generate_launch_description():
                               description="serial of the wrist camera (default: $WRIST_SERIAL, else the other camera)"),
         DeclareLaunchArgument("tripod_profile", default_value="848x480x30",
                               description="tripod color and depth profile (D435i native depth resolution)"),
+        DeclareLaunchArgument("calibration_file", default_value="~/table_camera_calibration.yaml",
+                              description="table camera pose from tools/calibrate_table_camera.py (reloaded when it changes)"),
         DeclareLaunchArgument("tripod_color", default_value="",
                               description="rocket profile for the tripod camera (default: rocket_color)"),
     ]

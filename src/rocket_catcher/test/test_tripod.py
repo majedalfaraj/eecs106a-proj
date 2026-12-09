@@ -133,3 +133,94 @@ def test_fallback_skips_a_try_with_a_big_offset_or_no_pairs():
         fb.add_tripod(i / 30, [0.1, 0.6, 0.3 - 0.08], 'TRACK')   # 8 cm apart: bad calibration
     fb.set_mode('APPROACH', 'TRACK')
     assert fb.offset is None and fb.add_tripod(2.0, [0, 0, 0], 'APPROACH') is None
+
+
+# ---------------------------------------------------------------------------- handover
+def going_in(fb, t0=0.0):
+    t = hover(fb, t0)
+    fb.set_mode('APPROACH', 'TRACK')
+    return t
+
+
+def test_handover_far_out_behaves_like_fallback():
+    fb = tp.TripodFallback()
+    t = going_in(fb)
+    fb.set_standoff(0.14)                                   # still above the 0.10 handover
+    fb.add_wrist(t, [0.1, 0.6, 0.3])
+    assert fb.add_tripod(t + 0.03, [0.1, 0.6, 0.3] - B, 'APPROACH') is None
+    assert fb.wrist_allowed(t + 0.04, 'APPROACH')
+
+
+def test_handover_tripod_steers_and_wrist_is_dropped_while_tripod_is_fresh():
+    fb = tp.TripodFallback()
+    t = going_in(fb)
+    fb.set_standoff(0.08)
+    fb.add_wrist(t, [0.1, 0.6, 0.3])                        # wrist still fresh, but too close to trust
+    out = fb.add_tripod(t + 0.02, [0.1, 0.6, 0.3] - B, 'APPROACH')
+    assert np.allclose(out, [0.1, 0.6, 0.3]) and fb.handover_standoff == pytest.approx(0.08)
+    assert not fb.wrist_allowed(t + 0.05, 'APPROACH')
+    assert fb.wrist_allowed(t + 0.2, 'APPROACH')            # tripod silent > 0.1 s: wrist again
+    assert fb.source(t + 0.1) == 'tripod' and fb.source(t + 0.5) == 'wrist'
+    out = fb.add_tripod(t + 0.3, [0.1, 0.6, 0.3] - B, 'CLAMP')
+    assert out is not None                                  # CLAMP always tripod-steered
+    fb.set_mode('VERIFY', 'CLAMP')
+    assert fb.wrist_allowed(t + 0.31, 'VERIFY') and fb.add_tripod(t + 0.32, [0, 0, 0], 'VERIFY') is None
+
+
+def test_handover_step_limit_pulls_a_bad_frame_in():
+    fb = tp.TripodFallback()
+    t = going_in(fb)
+    fb.set_standoff(0.05)
+    pred = np.array([0.1, 0.6, 0.3])
+    out = fb.add_tripod(t + 0.02, pred + [0.2, 0, 0] - B, 'APPROACH', pred=pred)   # a hand 20 cm away
+    assert np.allclose(out, pred + [0.03, 0, 0])
+
+
+def test_modes_off_and_fallback():
+    fb = tp.TripodFallback(tp.FallbackParams(mode='off'))
+    t = going_in(fb)
+    fb.set_standoff(0.05)
+    assert fb.add_tripod(t + 0.5, [0.1, 0.6, 0.3], 'CLAMP') is None and fb.wrist_allowed(t + 0.5, 'CLAMP')
+    fb = tp.TripodFallback(tp.FallbackParams(mode='fallback'))
+    t = going_in(fb)
+    fb.set_standoff(0.05)
+    fb.add_wrist(t, [0.1, 0.6, 0.3])
+    assert fb.add_tripod(t + 0.02, [0.1, 0.6, 0.3], 'APPROACH') is None             # wrist fresh: wrist only
+    assert fb.wrist_allowed(t + 0.03, 'APPROACH')
+
+
+# ---------------------------------------------------------------------------- board calibration file
+def write_board_yaml(path, t=(0.4, 0.9, 0.05), q=(0.0, 0.0, 0.0, 1.0), parent='base_link'):
+    path.write_text(f"""parent_frame: {parent}
+child_frame: tripod_color_optical_frame
+translation_xyz_m: [{t[0]}, {t[1]}, {t[2]}]
+rotation_xyzw: [{q[0]}, {q[1]}, {q[2]}, {q[3]}]
+matrix_4x4: [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+sample_count: 20
+translation_spread_m: {{rms: 0.002, max: 0.004}}
+rotation_spread_deg: {{rms: 0.3, max: 0.6}}
+""")
+
+
+def test_load_board_calibration(tmp_path):
+    f = tmp_path / 'table.yaml'
+    q = tp.rot_to_quat_xyzw(R_TRUE)
+    write_board_yaml(f, q=q)
+    b = tp.load_board_calibration(f)
+    assert b.frame == 'tripod_color_optical_frame' and '20 samples' in b.text
+    assert np.allclose(b.g_base_cam[:3, :3], R_TRUE, atol=1e-9) and np.allclose(b.g_base_cam[:3, 3], [0.4, 0.9, 0.05])
+    write_board_yaml(f, parent='world')
+    with pytest.raises(ValueError):
+        tp.load_board_calibration(f)
+
+
+def test_board_health_trips_only_after_hold():
+    g = np.eye(4)
+    g[:3, :3], g[:3, 3] = R_TRUE, T_TRUE
+    p_t, p_b = swing_points(n=60)
+    h = tp.BoardHealth(limit=0.04, hold=5.0, window=40)
+    assert h.update(0.0, g, list(p_t), list(p_b)) and h.error < 1e-6
+    shifted = list(p_b + [0.06, 0, 0])                       # the table camera was bumped 6 cm
+    assert h.update(1.0, g, list(p_t), shifted)              # bad, but not for 5 s yet
+    assert not h.update(6.5, g, list(p_t), shifted)
+    assert h.update(7.0, g, list(p_t), list(p_b))            # good again resets
