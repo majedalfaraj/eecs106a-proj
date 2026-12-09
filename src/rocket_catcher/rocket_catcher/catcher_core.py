@@ -68,7 +68,7 @@ class CoreParams:
     standoff: float = 0.20             # m, hover distance d0 (camera ~0.33 m from the rocket)
     blind_distance: float = 0.07       # m, below this standoff the wrist depth is expected to drop out
     lead: float = 0.15                 # s, the reference uses the estimate this far ahead (arm lag)
-    t_min: float = 0.8                 # s, shortest move-in (trial setting; lower once contact error is small)
+    t_min: float = 0.9                 # s, shortest move-in (main default; was 1.2 there until Dec 9)
     t_max: float = 1.4                 # s, longest move-in worth trying
     back_time: float = 0.6             # s to back off to hover after a skipped close or a release
     swing_amplitude: float = 0.10      # m, A for the motion budget (same as TrackerParams)
@@ -97,7 +97,8 @@ class CoreParams:
     hover_ff_deadband: float = 0.05    # m/s, TRACK: estimated rocket speed below this is not fed forward
     push_through: float = 0.05       # m, the push ends this far PAST the jaw centre (lab Dec 8: it stopped
                                        # ~1 inch short and closed on air; jaw opening assumed 5 cm deep)
-    push_speed: float = 0.08         # m/s faster than the rocket at the jaw centre and after it (palm push)
+    push_speed: float = 0.15         # m/s faster than the rocket at the jaw centre and after it (palm push;
+                                     # 0.08 until Dec 9: the last part crept while a hand-moved rocket wandered)
     close_lead: float = 0.0          # (unused since Dec 9: see close_depth)
     close_depth: float = 0.015       # m the jaw centre must be PAST the rocket (measured arm vs estimate) to close
     back_dist: float = 0.15          # m, after the close: back off (jaws closed) so a missed rocket is > 0.195 m
@@ -109,6 +110,14 @@ class CoreParams:
                                      # (a turning point of a side swing; along the approach the push absorbs it)
     turn_wait: float = 2.0           # s after the other go checks first passed (in this TRACK) without such a
                                      # moment: go on the normal rule anyway
+    approach_speed_gain: float = 1.4   # APPROACH / CLOSE only: v_max x this (lab Dec 9: "snappier, more aggression
+                                       # ONLY on that last part"); hover tracking keeps v_max / a_max
+    approach_accel_gain: float = 1.35  # APPROACH / CLOSE only: a_max x this (0.4 / 1.2 -> 0.56 / 1.62); main raises
+                                       # its joint acceleration cap by the same factor, at most to 4 rad/s^2
+    lost_back: float = 0.10            # m, TRACK with the rocket lost: back off this far along -n (wider view:
+                                       # the D435i sees ~0.65 m across at 0.34 m, ~0.85 m at 0.44 m) ...
+    lost_back_after: float = 0.5       # s after the hold starts (short dropouts never move the arm) ...
+    lost_back_time: float = 1.2        # s, over this long (min-jerk); then hold there until lost_hold -> SEARCH
     amp_margin: float = 0.02           # m, added to the measured swing amplitude for the move-in budget
     amp_window: float = 2.0            # s (> one swing period, 1.8 s at 0.84 m), window of that measurement
 
@@ -123,6 +132,8 @@ class TickOut:
     gripper: list = field(default_factory=list)       # 'open' / 'close' toggles to send now
     logs: list = field(default_factory=list)          # (level, text)
     debug: list = field(default_factory=list)
+    speed_gain: float = 1.0                           # approach boost now applied (main scales its joint caps)
+    accel_gain: float = 1.0
 
 
 class CatcherCore:
@@ -134,6 +145,7 @@ class CatcherCore:
         self.closep = closep or CloseParams()
         self.fp = fp or FsmV5Params(contact_time=self.closep.contact_time)
         self.ctrl = controller or CartesianController(kp=self.closep.kp)
+        self._v_base, self._a_base = self.ctrl.v_max, self.ctrl.a_max     # hover limits (approach: x gains)
         self.gripper = gripper or GripperModel('open', 0.5, 0.5)
         self.tracker = GraspTracker(self.tp)
         self.axisf = AxisFilter()
@@ -347,7 +359,8 @@ class CatcherCore:
             why.append(f'robot speed scaling {s_txt} (slider / safety): not starting a catch')
         # the move-in budget no longer reserves speed for the swing (lab Dec 8: it only ever went for a still
         # rocket): T from the move-in alone; the feedforward follows the swing on top, clipped at v_max
-        T, note = approach_time(self.cp.standoff, self.ctrl.v_max, self.ctrl.a_max, self.omega,
+        T, note = approach_time(self.cp.standoff, self._v_base * self.cp.approach_speed_gain,
+                                self._a_base * self.cp.approach_accel_gain, self.omega,
                                 0.0, self.cp.t_min, self.cp.t_max)
         if T is None:
             why.append(note)
@@ -490,6 +503,11 @@ class CatcherCore:
             sp = float(np.linalg.norm(v_ff))
             if sp > 0.0:
                 v_ff = v_ff * max(0.0, 1.0 - self.cp.hover_ff_deadband / sp)
+        boost = state in (APPROACH, CLOSE)
+        out.speed_gain = self.cp.approach_speed_gain if boost else 1.0
+        out.accel_gain = self.cp.approach_accel_gain if boost else 1.0
+        # back to the hover limits after it: the controller brakes from the faster speed at the hover a_max
+        self.ctrl.v_max, self.ctrl.a_max = self._v_base * out.speed_gain, self._a_base * out.accel_gain
         v, w, _ = self.ctrl.step(dt, p_ref, v_ff, R_ref, arm['p'], arm['R'], v_cap=v_cap, w_ff=w_ff,
                                  deadband=deadband, smooth=state not in (APPROACH, CLOSE))
         self.p_ref, self.R_ref = p_ref, R_ref
@@ -501,6 +519,8 @@ class CatcherCore:
     def _enter(self, t, src, dst, est, arm, out):
         if src == TRACK:
             self._ready_since = None
+        if dst == TRACK:
+            self._lost_anchor = None
         if dst == SEARCH or (dst in FOLLOW and src not in FOLLOW):
             self._start_blend(t, arm)
             self._filt = None
@@ -554,13 +574,22 @@ class CatcherCore:
             if self.p_ref is None:
                 return None, None, None, None
             if self._lost_anchor is None:
-                self._lost_anchor = (self.p_ref.copy(), self.d)
-            if self.n is None or self.dprof is None:
-                return self.p_ref, np.zeros(3), self.R_ref, None
-            d, ddot = self.dprof.at(t)
-            p0, d0 = self._lost_anchor
+                self._lost_anchor = (self.p_ref.copy(), self.d, float(t), self.R_ref)
+            p0, d0, t_lost, R0 = self._lost_anchor
+            if self.n is None:
+                return p0, np.zeros(3), R0, None
+            d, ddot = self.dprof.at(t) if self.dprof is not None else (d0, 0.0)
             self.d = d
-            return p0 - (d - d0) * self.n, -ddot * self.n, self.R_ref, None
+            # Dec 9 (lab: lost a hand-moved rocket, held still, went home and never saw it again): after
+            # lost_back_after, back off lost_back along -n for a wider view; the lost_hold timer is unchanged
+            s = (t - t_lost - self.cp.lost_back_after) / max(self.cp.lost_back_time, 1e-6)
+            s = min(max(s, 0.0), 1.0)
+            back = self.cp.lost_back * min_jerk(s)
+            back_rate = self.cp.lost_back * min_jerk_rate(s, max(self.cp.lost_back_time, 1e-6))
+            p = p0 - (d - d0 + back) * self.n
+            v = -(ddot + back_rate) * self.n
+            p, v, _ = clamp_to_workspace(p, v, self.wmin, self.wmax, self.cp.workspace_min_radius)
+            return p, v, R0, None
         self._lost_anchor = None
         if not est.valid:
             return None, None, None, None

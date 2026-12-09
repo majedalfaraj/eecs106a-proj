@@ -37,7 +37,7 @@ class FsmV5Params:
     stale_age: float = 0.25        # s, newest usable point older than this = stale (outside the blind zone)
     blind_max: float = 1.0         # s with no usable point from either camera: approach given up even before
                                    # close_late (the normal blind end of a move-in is ~0.4-0.7 s)
-    lost_hold: float = 1.5         # s without the wrist seeing the rocket in TRACK before going home
+    lost_hold: float = 3.0         # s without the wrist seeing the rocket in TRACK before going home
     contact_time: float = 0.35     # s, toggle -> pads touch (same as CloseParams.contact_time)
     follow_time: float = 0.25      # s the jaws keep following after contact before checking the grasp
     release_timeout: float = 3.0   # s for the jaws to open in RELEASE before INSPECT

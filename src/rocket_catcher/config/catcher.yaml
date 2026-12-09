@@ -17,7 +17,7 @@ standoff: 0.20            # m, hover distance (camera ~0.33 m from the rocket, a
 blind_distance: 0.07      # m, wrist depth expected to drop out below this standoff (848x480 min-Z 0.195 m
                           # minus the camera's 0.126 m to the jaw axis)
 lead: 0.15                # s, reference uses the estimate this far ahead (arm lag; was 0.05, always behind)
-t_min: 1.2                # s, shortest move-in (SAFE START Dec 8 night; lower once it catches)
+t_min: 0.9                # s, shortest move-in (Dec 9: 1.2 -> 0.9, approach runs at 1.4 x v_max, 1.35 x a_max)
 t_max: 2.0                # s, longest move-in worth trying
 back_time: 0.6            # s to back off to hover after a skipped close / release
 swing_amplitude: 0.10     # m, MEASURE: half the side-to-side travel of the swings you will make
@@ -65,7 +65,7 @@ sigma_tripod: 0.020       # m, tripod x, y noise. Check: "NIS tripod" should be 
 stale_age: 0.25           # s, newest point older than this = stale (no go; approach aborts outside the blind zone)
 blind_max: 1.0            # s with no point from either camera before an approach is given up
 lost_timeout: 0.3         # s, TRACK holds still when the wrist estimate is older
-lost_hold: 1.5            # s without the rocket in TRACK before going home
+lost_hold: 3.0            # s without the rocket in TRACK before going home (backs off 10 cm first for a wider view)
 max_stamp_skew: 0.2       # s, warn when a point is this old on arrival
 workspace_min: [-0.60, 0.15, 0.00]   # m, base_link box for grasp_tcp. PLACEHOLDER
 workspace_max: [0.60, 0.85, 0.80]

@@ -102,9 +102,9 @@ def test_inspect_commands_and_stop():
 def test_track_loses_the_rocket_and_goes_home():
     f = CatcherFsmV5()
     to_state(f, TRACK)
-    f.step(1.0, inp(age_wrist=1.0, age_any=1.0))
-    assert f.state == TRACK
-    f.step(2.0, inp(age_wrist=1.6, age_any=1.6))
+    f.step(1.0, inp(age_wrist=2.5, age_any=2.5))
+    assert f.state == TRACK                     # lost_hold 3 s (Dec 9; was 1.5)
+    f.step(2.0, inp(age_wrist=3.1, age_any=3.1))
     assert f.state == SEARCH
 
 

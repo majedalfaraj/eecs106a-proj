@@ -78,6 +78,10 @@ SPEED_SCALING_TOPIC = '/speed_scaling_state_broadcaster/speed_scaling'
 # the tcp keeps its direction). 6 rad/s^2 still faulted (11:24 PM, per-tick changes up to 8.7 rad/s^2 at
 # 0.8 m/s, 4 m/s^2); 2.5 goes with a_max 1 m/s^2 (~2 rad/s^2 at a 0.5 m lever). Raise both together.
 JOINT_ACC_PER_A = 2.5      # joint acceleration cap = this x --a_max (rad/s^2 per m/s^2), so raising a_max raises both
+# Dec 9 ("snappier, ONLY on that last part"): in APPROACH / CLOSE the core raises v_max / a_max by its approach
+# gains (TickOut.speed_gain / accel_gain); the joint speed and acceleration caps go up by the same factors, the
+# acceleration cap at most to this (well under the ~6 rad/s^2 that faulted)
+JOINT_ACC_BOOST_MAX = 4.0  # rad/s^2
 
 
 def stamp_s(stamp):
@@ -130,6 +134,7 @@ class RocketCatcherV5(Node):
         self.create_subscription(String, '/catcher/command', lambda m: self.core.command(m.data), 10)
         self._velocity_pub = self.create_publisher(Float64MultiArray, '/forward_velocity_controller/commands', 10)
         self._q_sent = np.zeros(6)
+        self._gains = (1.0, 1.0)              # (speed, accel) approach gains of the last tick
         self._t_sent = time.monotonic()
         self.gripper_cli = self.create_client(Trigger, '/toggle_gripper')
         self.state_pub = self.create_publisher(String, '/catcher/state', 10)
@@ -255,18 +260,25 @@ class RocketCatcherV5(Node):
             self.get_logger().error('Non-finite joint velocity command, sending zero', throttle_duration_sec=1.0)
             self.send_zero()
             return
-        qdot = cap_joint_speeds(qdot, min(float(self.args.max_joint_speed), 3.0))
+        qdot = cap_joint_speeds(qdot, self.joint_speed_cap())
         now = time.monotonic()
         dt = min(max(now - self._t_sent, 0.002), 0.02)
         self._t_sent = now
         step = qdot - self._q_sent
-        k = float(np.max(np.abs(step))) / (JOINT_ACC_PER_A * float(self.args.a_max) * dt)
+        k = float(np.max(np.abs(step))) / (self.joint_acc_cap() * dt)
         if k > 1.0:
             step = step / k
         self._q_sent = self._q_sent + step
         if self.args.print_velocities:
             print(self._q_sent)
         self._velocity_pub.publish(Float64MultiArray(data=self._q_sent.tolist()))
+
+    def joint_speed_cap(self):
+        return min(float(self.args.max_joint_speed) * self._gains[0], 3.0)
+
+    def joint_acc_cap(self):
+        base = JOINT_ACC_PER_A * float(self.args.a_max)
+        return base if self._gains[1] <= 1.0 else max(base, min(base * self._gains[1], JOINT_ACC_BOOST_MAX))
 
     def send_zero(self):
         """Zero joint speeds, reached at the joint acceleration cap (call every tick; ramp_to_zero blocks until stopped)."""
@@ -447,6 +459,7 @@ class RocketCatcherV5(Node):
                 self.send_zero()
                 self.get_logger().warn('Stale joint states / wrist TF: zero velocity', throttle_duration_sec=1.0)
                 continue
+            self._gains = (out.speed_gain, out.accel_gain) if out.active else (1.0, 1.0)
             if not out.active:
                 self.send_zero()
             else:
@@ -454,7 +467,7 @@ class RocketCatcherV5(Node):
                 J = jfs.spatial_jacobian(UR7E_TWISTS, arm['q'])
                 qdot, s_min = dls_joint_velocities(np.asarray(J, dtype=float), V)
                 self._joint_note = joint_text(arm['q'], s_min)
-                why = joint_guard(arm['q'], cap_joint_speeds(qdot, min(float(self.args.max_joint_speed), 3.0)), s_min)
+                why = joint_guard(arm['q'], cap_joint_speeds(qdot, self.joint_speed_cap()), s_min)
                 if why:
                     self.send_zero()
                     self.get_logger().error(f'STOPPING: {why}. Free-drive the arm back to a normal pose (gripper '
@@ -514,7 +527,7 @@ def make_parser():
     p.add_argument('--standoff', type=float, default=0.20, help='m, hover distance')
     p.add_argument('--blind_distance', type=float, default=0.07, help='m, standoff where wrist depth drops out')
     p.add_argument('--lead', type=float, default=0.15, help='s, reference uses the estimate this far ahead')
-    p.add_argument('--t_min', type=float, default=1.2, help='s, shortest move-in')
+    p.add_argument('--t_min', type=float, default=0.9, help='s, shortest move-in')
     p.add_argument('--t_max', type=float, default=2.0, help='s, longest move-in worth trying')
     p.add_argument('--back_time', type=float, default=0.6)
     p.add_argument('--swing_amplitude', type=float, default=0.10, help='m, MEASURE')
@@ -554,7 +567,7 @@ def make_parser():
     p.add_argument('--stale_age', type=float, default=0.25)
     p.add_argument('--blind_max', type=float, default=1.0)
     p.add_argument('--lost_timeout', type=float, default=0.3)
-    p.add_argument('--lost_hold', type=float, default=1.5)
+    p.add_argument('--lost_hold', type=float, default=3.0)
     p.add_argument('--max_stamp_skew', type=float, default=0.2)
     p.add_argument('--workspace_min', type=float, nargs=3, default=[-0.60, 0.15, 0.00])
     p.add_argument('--workspace_max', type=float, nargs=3, default=[0.60, 0.85, 0.80])
