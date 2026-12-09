@@ -76,6 +76,13 @@ def camera_actions(context):
     tripod = arg('tripod') == 'true'
     wrist_serial, tripod_serial = arg('wrist_serial').lstrip('_'), arg('tripod_serial').lstrip('_')
     actions = []
+    if not tripod and not wrist_serial:
+        serials = connected_serials()
+        if len(serials) != 1:
+            raise RuntimeError('Pass wrist_serial:=<wrist serial> when one wrist device cannot be identified.')
+        wrist_serial = serials[0]
+    if not tripod:
+        actions.append(LogInfo(msg=f'Wrist-only camera serial: {wrist_serial}'))
     if tripod:
         if not tripod_serial:
             raise RuntimeError(

@@ -233,3 +233,28 @@ class ReadinessMonitor:
             'ready': bool(ready), 'abort': bool(abort), 'committed': bool(committed),
             'stale': stale, 'failed': failed, 'aborted_by': aborted_by if abort else [],
         }
+
+
+def jaw_alignment(tcp, target, axis, offset, velocity, tcp_velocity, age, residual,
+                  approach, closing, half_clearance, depth_limit, axial_limit, speed_bound,
+                  calibration_error, close_time):
+    """Conservative pre-close envelope around the latest observed grasp point (SI units)."""
+    from .grasp_reference import axis_vector
+    if tcp is None or target is None:
+        return False, {}
+    limits = [half_clearance, depth_limit, axial_limit, speed_bound, calibration_error, close_time]
+    if not (np.isfinite(age) and np.isfinite(residual) and 0 <= age and 0 <= residual):
+        return False, {}
+    rotation = tcp[:3, :3].T
+    delta = rotation @ (target + axis * offset - tcp[:3, 3])
+    relative = rotation @ (velocity - tcp_velocity)
+    axes = np.array([axis_vector(closing), axis_vector(approach),
+                     np.cross(axis_vector(approach), axis_vector(closing))])
+    error = np.abs(axes @ delta)
+    if not np.all(np.isfinite(limits)) or min(limits) <= 0:
+        return False, {'jaw_error_m': error.tolist(), 'age_s': age, 'envelope_configured': False}
+    margin = calibration_error + residual + age * speed_bound
+    required = error + margin + np.abs(axes @ relative) * close_time
+    valid = np.all(np.isfinite(required)) and np.linalg.norm(velocity) <= speed_bound
+    return bool(valid and np.all(required < [half_clearance, depth_limit, axial_limit])), {
+        'jaw_error_m': error.tolist(), 'required_clearance_m': required.tolist(), 'age_s': age}

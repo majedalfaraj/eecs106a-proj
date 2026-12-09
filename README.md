@@ -90,7 +90,7 @@ Move the sliders until only the rocket is white. The hue range can wrap, so H mi
 **3. Catcher:**
 
 ```bash
-ros2 run rocket_catcher main --dry_run            # first: computes everything, publishes zero velocity
+ros2 run rocket_catcher main --dry_run            # passive diagnostics; sends no actuator commands
 ros2 run rocket_catcher main --color orange       # for real (lab 7 controller switch happens here)
 ```
 
@@ -102,7 +102,7 @@ Useful options (`--help` lists all; the defaults below are the ones in `config/c
 
 | Option | Default | Effect |
 |---|---|---|
-| `--dry_run` | off | Logs everything, sends only zero velocity, no controller switch, no gripper calls |
+| `--dry_run` | off | Computes references and publishes diagnostics; no actuator commands or controller switch |
 | `--color` | none | Pushes a rocket profile into `/process_pointcloud` first |
 | `--track_point centroid\|top` | `centroid` | Follow the centroid (`/rocket_pose`) or the top end (`/rocket_top`) |
 | `--standoff` | `0.15` | TRACK standoff (m) |
@@ -111,7 +111,7 @@ Useful options (`--help` lists all; the defaults below are the ones in `config/c
 | `--closing_axis` / `--approach_axis` | `-x` / `z` | Gripper roll (see the camera geometry note) |
 | `--close_time` / `--open_time` | `0.5` (measured) | Jaw motion times (s) |
 | `--gripper_start` | `open` | Jaw state at startup (the service gives no feedback) |
-| `--unseen_result` | `holding` | Grasp-check result when the rocket is out of view after the clamp |
+| `--unseen_result` | `unverified` | Grasp-check result when the rocket is out of view after the clamp |
 | `--max_retries` | `5` | Misses in a row before waiting for `go` |
 | `--workspace_min` / `--workspace_max` | | Box the grasp point is clamped to while following |
 | `--Kp` / `--Kd` / `--Ki` | lab 7 gains | Controller gains |
@@ -145,6 +145,31 @@ Ctrl-C also stops. Never stop `main` with Ctrl-Z or `kill -9`: `forward_velocity
 
 See the [table camera calibration guide](TABLE_CAMERA_CALIBRATION.md) for the lab setup,
 terminal-by-terminal commands, and the optional single-tag test.
+
+## Wrist-only measurements and close settings
+
+From the sourced ROS 2 lab shell, start the recorder before starting main:
+
+```bash
+python3 tools/record_catch.py --note "Wrist only; fixed target"
+```
+
+Ctrl+C in the recorder finalizes a bag and a compressed CSV in one archive. Compare the
+base-frame centroid and top, measured TCP and goal, timestamps, velocity commands, and
+`/catcher/measurement` by phase. Use an independently measured fixture point to distinguish
+repeatability from absolute accuracy. The recorder includes filtered points, camera information
+and TF; it does not record full images. Give the archive an observed outcome for each attempt.
+
+The default configuration allows tracking only. In `config/catcher.yaml`, enter the measured
+half-clearance between the open jaws and the rocket, allowable error along approach and rocket
+axes, an upper bound on target speed for this trial, and the localization/TCP calibration error.
+Use meters and seconds. All five values must be positive to enable approach. Each must describe
+your fixture, gripper and camera. Validate the workspace and physical clearances in the lab.
+With multiple cameras connected, pass the wrist serial even when `tripod:=false`.
+The close gate compares the last accepted point to the measured jaw frame, adding allowances for
+sample age, observed fit scatter and current relative velocity over the closing interval. Rapid
+changes of motion during closure can exceed this estimate. A camera dropout past the configured
+prediction budget during approach or clamp stops the run. Inspect the jaw state before restarting.
 
 ## How it works
 
@@ -195,7 +220,7 @@ The default roll (`--approach_axis z --closing_axis -x`) puts gripper +y along t
 
 If the jaws actually close along gripper y, use `--closing_axis y`. In that case the camera ends up beside the rocket and the last ~20 cm of the approach is blind, so raise `--standoff` and `--blind_standoff`. Near the grasp the visible centroid also shifts as the gripper hides the lower body; `--track_point top` may be steadier.
 
-The point cloud usually loses a held rocket because it is closer than the RealSense minimum depth. This is why the grasp check counts "not seen" as holding by default (`--unseen_result`), and why the slip check only triggers on a rocket seen outside the jaws.
+An occluded grasp is unverified by default. The catcher stops for inspection and leaves the jaws in their current state.
 
 ## What changed from v3
 

@@ -28,10 +28,12 @@ Topics: std_msgs/Empty on /catcher/stop, std_msgs/String on /catcher/command ('s
 """
 
 import math
+import json
 import rclpy
 from rclpy.node import Node
 import numpy as np
-from tf2_ros import TransformListener, Buffer
+from tf2_ros import TransformListener, Buffer, TransformException
+from controller_manager_msgs.srv import ListControllers
 from std_msgs.msg import Float64MultiArray, String, Empty
 from geometry_msgs.msg import PoseStamped, PointStamped, Vector3Stamped
 from sensor_msgs.msg import JointState, PointCloud2
@@ -55,7 +57,7 @@ from .kinematics import UR7E_TWISTS, rot_to_quat, point_velocity, rotation_error
 from .estimator import RocketEstimator, EstimatorParams, slowest_ahead, swing_timing_ok
 from .grasp_reference import GraspReference, FOLLOW_MODES, SEARCH_MODES, in_workspace
 from .catcher_config import apply_config
-from .readiness import ReadinessMonitor, tcp_point_velocity
+from .readiness import ReadinessMonitor, tcp_point_velocity, jaw_alignment
 from .fsm import (CatcherFSM, FsmInputs, FsmParams, GripperModel, GraspCheck, SlipWatch, make_jaw_region,
                   parse_command, STOP, TRACK, APPROACH, CLAMP, VERIFY, BRAKE, HOLD, CMD_STOP)
 from . import perception_core as pcore
@@ -82,6 +84,13 @@ class RocketCatcher(Node):
         super().__init__('rocket_catcher')
 
         self.args = args
+        self.switch_attempted = False
+        self.grasp_configured = all(math.isfinite(x) and x > 0 for x in (
+            args.jaw_half_clearance, args.jaw_depth_limit, args.jaw_axial_limit,
+            args.jaw_target_speed_bound, args.jaw_calibration_error))
+        if not self.grasp_configured:
+            self.get_logger().warn('Tracking only: configure the measured jaw envelope to enable approach')
+
         self.tf_buffer = Buffer()
         # /tf (~500 Hz) gets its own node and thread. On this node it shared the one-callback-per-step
         # spin_once of the control loop with every other topic and pushed the rocket detections 0.5-1 s behind.
@@ -118,6 +127,7 @@ class RocketCatcher(Node):
         self._tripod_seen = False
         self.create_subscription(Empty, '/catcher/stop', lambda _: self.commands.append(CMD_STOP), 10)
         self.create_subscription(String, '/catcher/command', lambda m: self.commands.append(m.data), 10)
+        self.measurement_pub = self.create_publisher(String, '/catcher/measurement', 10)
         self.state_pub = self.create_publisher(String, '/catcher/state', 10)
         self.goal_pub = self.create_publisher(PoseStamped, '/catcher/goal', 10)
         self.tcp_pub = self.create_publisher(PoseStamped, '/catcher/tcp', 10)    # actual grasp_tcp (analyze_run)
@@ -166,12 +176,14 @@ class RocketCatcher(Node):
         self.slip_watch = SlipWatch()
         self.jaw_region = None
         self.ref = None
-        self.measurements = []          # (t, p) since the last tick, for the grasp / slip checks
+        self.measurements = []          # (camera stamp, p) since the last tick, for the grasp / slip checks
         self.commands = []              # operator commands since the last tick
         self.last_axis = None           # (stamp, axis) of the latest /rocket_axis
         self.last_joint_speeds = np.zeros(6)
         self._warned_frame = False
         self._use_arrival = (args.stamp == 'arrival')
+        if self._use_arrival and not args.dry_run:
+            raise ValueError('Live control requires acquisition timestamps (--stamp camera)')
         self._callbacks_run = 0      # spin_pending: did spin_once handle anything
 
     # ------------------------------------------------------------------ callbacks
@@ -179,7 +191,7 @@ class RocketCatcher(Node):
         """Store current joint state (lab 7) and record the start pose once (lab 5)"""
         self._callbacks_run += 1
         self.current_joint_state = msg
-        self.joint_state_time = self.get_clock().now().nanoseconds * 1e-9
+        self.joint_state_time = rclpy.time.Time.from_msg(msg.header.stamp).nanoseconds * 1e-9
         if self.start_joints is None:
             self.start_joints = copy.deepcopy(msg)
             self.get_logger().info('Recorded the start pose, we will come back here to search and after a miss')
@@ -211,14 +223,17 @@ class RocketCatcher(Node):
             self.get_logger().warn(f'/rocket_pose is {t_arrival - t_stamp:+.2f} s old when it reaches main: perception '
                                    'or main is falling behind (close RViz point-cloud displays, check `ros2 topic delay '
                                    '/rocket_pose`)', throttle_duration_sec=2.0)
+        if t_stamp <= 0 or t_stamp > t_arrival or t_arrival - t_stamp > self.args.lost_timeout:
+            return
         t = t_arrival if self._use_arrival else t_stamp
         p = np.array([msg.point.x, msg.point.y, msg.point.z])
         axis = self.last_axis[1] if (self.last_axis is not None and abs(self.last_axis[0] - t_stamp) < 1e-6) else None
         self.tripod.add_wrist(t, p)
-        self.measurements.append((t, p))
+
         if not self.tripod.wrist_allowed(t, self.fsm.state):
             return                  # the tripod steers the close end of the approach (tripod_mode handover)
-        self.estimator.add_measurement(t, p, axis)
+        if self.estimator.add_measurement(t, p, axis):
+            self.measurements.append((msg.header.stamp, p))
 
     def tripod_callback(self, msg):
         """Tripod point (base_link): only fed to the estimator in APPROACH / CLAMP when the wrist lost it."""
@@ -249,11 +264,11 @@ class RocketCatcher(Node):
             ]
         )
 
-    def find_g(self, source_frame):
+    def find_g(self, source_frame, stamp=None):
         """Finds the desired frame in the spatial frame"""
         target_frame = 'base_link'
 
-        transform = self.tf_buffer.lookup_transform(target_frame, source_frame, rclpy.time.Time())
+        transform = self.tf_buffer.lookup_transform(target_frame, source_frame, stamp if stamp is not None else rclpy.time.Time())
 
         pos = transform.transform.translation
         rot = transform.transform.rotation
@@ -296,6 +311,8 @@ class RocketCatcher(Node):
 
     def send_zero(self):
         """Sets all joint velocities to 0"""
+        if self.args.dry_run or not self.switch_attempted:
+            return
         vel_msg = Float64MultiArray()
         vel_msg.data = [0.0]*6
         self._velocity_pub.publish(vel_msg)
@@ -388,22 +405,20 @@ class RocketCatcher(Node):
             self.get_logger().info(f'Start joints: {np.round(self.start_joints.position, 3).tolist()}')
         self.get_logger().info(f'Start (search) pose of grasp_tcp: {np.round(g_tcp[:3, 3], 3).tolist()}')
         if not in_workspace(g_tcp[:3, 3], self.grasp_ref.wmin, self.grasp_ref.wmax, self.grasp_ref.rmin):
-            self.get_logger().warn('The start pose is outside the workspace box (--workspace_min/max). It is used '
-                                   'as is; the box only limits where the arm follows the rocket.')
+            raise RuntimeError('Start/retreat pose outside configured workspace')
 
     def check_gripper_service(self):
         """lab 5 _toggle_gripper waits 5 s for the service; here only once at startup."""
         if self.args.dry_run:
             return
-        if not self.gripper_cli.wait_for_service(timeout_sec=5.0):
-            self.get_logger().error('Gripper service /toggle_gripper not available: the arm will track, '
-                                    'but every clamp will time out')
+        if self.grasp_configured and not self.gripper_cli.wait_for_service(timeout_sec=5.0):
+            raise RuntimeError('Gripper service unavailable for configured catch')
 
     def toggle_gripper(self):
         """lab 5 _toggle_gripper, made non-blocking so the control loop keeps running while the jaws move."""
         if self.args.dry_run:
             self.get_logger().info('[dry_run] would call /toggle_gripper')
-            self.gripper.on_result(True)
+            self.gripper.on_result(True, self.get_clock().now().nanoseconds * 1e-9)
             return
         if not self.gripper_cli.service_is_ready():
             self.get_logger().error('Gripper service not available')
@@ -419,7 +434,7 @@ class RocketCatcher(Node):
         except Exception as e:
             self.get_logger().error(f'/toggle_gripper failed: {e}')
             ok = False
-        self.gripper.on_result(ok)
+        self.gripper.on_result(ok, self.get_clock().now().nanoseconds * 1e-9)
         self.get_logger().info('Gripper toggled.' if ok else f'Gripper toggle FAILED, model now {self.gripper.state}')
 
     def push_color_profile(self, color):
@@ -484,15 +499,17 @@ class RocketCatcher(Node):
 
     def arm_state(self, t):
         """(g_wrist, q, qdot) if the joint states and the wrist TF are fresh, else None (-> send_zero)."""
-        if self.current_joint_state is None or t - self.joint_state_time > JOINT_STATE_TIMEOUT:
+        if self.current_joint_state is None or not 0 <= t - self.joint_state_time <= JOINT_STATE_TIMEOUT:
             return None
         try:
             tf = self.tf_buffer.lookup_transform('base_link', 'wrist_3_link', rclpy.time.Time())
             age = t - rclpy.time.Time.from_msg(tf.header.stamp).nanoseconds * 1e-9
-            if age > TF_TIMEOUT:
+            if not 0 <= age <= TF_TIMEOUT:
                 return None
             g_w3 = self.find_g('wrist_3_link')
             q, qdot = self.get_joint_state()
+            if not all(np.isfinite(a).all() for a in (q, qdot, g_w3)):
+                return None
         except Exception:
             return None
         return g_w3, q, qdot
@@ -531,9 +548,18 @@ class RocketCatcher(Node):
     def run_catcher(self):
         """Lab 7 run_trajectory loop (~100 Hz cap) with the FSM choosing the goal every tick."""
         if not self.args.dry_run:
-            switch_controllers('pid')     # lab 7: 'pid' activates forward_velocity_controller
+            self.switch_attempted = True
+            switch_controllers('pid')
+            client = self.create_client(ListControllers, '/controller_manager/list_controllers')
+            if not client.wait_for_service(timeout_sec=2):
+                raise RuntimeError('Cannot confirm active controller')
+            future = client.call_async(ListControllers.Request())
+            rclpy.spin_until_future_complete(self, future, timeout_sec=2)
+            if not future.done() or not any(c.name == 'forward_velocity_controller' and c.state == 'active'
+                                            for c in future.result().controller):
+                raise RuntimeError('Velocity controller was not confirmed active')
         else:
-            self.get_logger().info('[dry_run] not switching controllers; publishing zero velocity only')
+            self.get_logger().info('[dry_run] passive diagnostics enabled')
         min_dt = 0.01  # cap the controller at ~100 Hz
         eta = None                      # None = re-initialise the PID (avoids derivative kick, lab 7)
         nu = np.zeros(6)
@@ -551,19 +577,43 @@ class RocketCatcher(Node):
             self.poll_keyboard()
 
             arm = self.arm_state(t)
-            g_tcp = q = qdot = pdot_tcp = None
-            if arm is not None:
-                g_w3, q, qdot = arm
-                g_tcp = g_w3 @ G_TCP
-                pdot_tcp = tcp_point_velocity(q, qdot, g_tcp[:3, 3], self.twists)
+            if arm is None:
+                self.send_zero()
+                self.get_logger().error('Stopped: stale arm feedback; inspect before restarting')
+                self.state_pub.publish(String(data=STOP))
+                break
+            g_w3, q, qdot = arm
+            g_tcp = g_w3 @ G_TCP
+            pdot_tcp = tcp_point_velocity(q, qdot, g_tcp[:3, 3], self.twists)
+
+            if not in_workspace(g_tcp[:3, 3], self.grasp_ref.wmin, self.grasp_ref.wmax, self.grasp_ref.rmin):
+                self.send_zero()
+                self.state_pub.publish(String(data=STOP))
+                self.get_logger().error('Stopped: measured TCP outside configured workspace')
+                break
 
             # ---- rocket, gripper, grasp / slip checks
             self.estimator.set_mode(self.fsm.state)
             rocket = self.estimator.state(t)
+            if self.fsm.state in (APPROACH, CLAMP) and rocket.measurement_age >= self.args.max_extrapolation:
+                self.send_zero()
+                self.state_pub.publish(String(data=STOP))
+                self.get_logger().warn('Stopped: last accepted observation exceeded prediction budget')
+                break
             self.gripper.tick(t)
-            if g_tcp is not None:
-                g_inv = np.linalg.inv(g_tcp)
-                for tm, p in self.measurements:
+            if self.gripper.state == 'unknown':
+                self.send_zero()
+                self.state_pub.publish(String(data=STOP))
+                self.get_logger().error('Stopped: gripper state unknown; inspect before restarting')
+                break
+            if self.fsm.state in (VERIFY, BRAKE, HOLD):
+                for stamp, p in self.measurements:
+                    sample_time = rclpy.time.Time.from_msg(stamp)
+                    tm = sample_time.nanoseconds * 1e-9
+                    try:
+                        g_inv = np.linalg.inv(self.find_g('wrist_3_link', sample_time) @ G_TCP)
+                    except TransformException:
+                        continue
                     p_tcp = g_inv[:3, :3] @ p + g_inv[:3, 3]
                     self.grasp_check.add(tm, p_tcp)
                     self.slip_watch.add(tm, p_tcp)
@@ -585,7 +635,12 @@ class RocketCatcher(Node):
                        and np.linalg.norm(ref['pose'][:3, 3] - g_tcp[:3, 3]) < HOME_POSITION_TOL
                        and rotation_error_angle(ref['pose'][:3, :3], g_tcp[:3, :3]) < HOME_ANGLE_TOL)
             timing_ok, timing_note = True, ''
-            if self.fsm.state == TRACK and r['ready'] and self.args.swing_timing:
+            if self.fsm.state in (APPROACH, CLAMP) and ref and not ref['reachable']:
+                self.send_zero()
+                self.state_pub.publish(String(data=STOP))
+                self.get_logger().warn('Stopped: grasp reference outside configured workspace')
+                break
+            if self.grasp_configured and self.fsm.state == TRACK and r['ready'] and self.args.swing_timing:
                 lead = self.args.catch_lead if self.args.catch_lead > 0 else self.args.approach_time + 0.1
                 pred = (lambda h, t=t: self.estimator.predict_ahead(t, h))
                 if pred(0.0) is not None:
@@ -593,10 +648,25 @@ class RocketCatcher(Node):
                     timing_ok = swing_timing_ok(v_lead, t_min, lead, self.args.slow_speed)
                     timing_note = (f'{v_lead:.2f} m/s predicted at the grab ({lead:.2f} s), slowest in '
                                    f'{"-" if t_min is None else f"{t_min:.2f} s"}')
-            inputs = FsmInputs(
+            aligned, detail = jaw_alignment(
+                g_tcp, rocket.measured_position, rocket.axis, self.grasp_offset, rocket.velocity, pdot_tcp,
+                rocket.measurement_age, rocket.fit_residual, self.args.approach_axis, self.args.closing_axis,
+                self.args.jaw_half_clearance, self.args.jaw_depth_limit, self.args.jaw_axial_limit,
+                self.args.jaw_target_speed_bound, self.args.jaw_calibration_error, self.args.close_time)
+            aligned = aligned and rocket.valid and rocket.measurement_age < min(self.args.age_max,
+                                                                                self.args.max_extrapolation)
+            if t - last_pub > 0.05:
+                detail.update(state=self.fsm.state, aligned=aligned, stamp=t,
+                              readiness_failures=r['failed'], abort_reasons=r['aborted_by'],
+                              gripper=self.gripper.state, toggle_pending=self.gripper.toggles_in_flight,
+                              last_observation=rocket.measurement_stamp if rocket.measured_position is not None else None,
+                              estimated_position=rocket.position.tolist() if rocket.valid else None,
+                              measured_position=rocket.measured_position.tolist() if rocket.measured_position is not None else None)
+                self.measurement_pub.publish(String(data=json.dumps(detail)))
+            inputs = FsmInputs(aligned=aligned,
                 timing_ok=timing_ok, timing_note=timing_note,
                 rocket_valid=rocket.valid, rocket_age=rocket.measurement_age, detection_rate=rocket.detection_rate,
-                ready=r['ready'], abort=r['abort'], standoff=(ref['standoff'] if ref is not None else float('nan')),
+                ready=r['ready'] and self.grasp_configured, abort=r['abort'], standoff=(ref['standoff'] if ref is not None else float('nan')),
                 gripper=self.gripper.state, grasp_result=None if grasp is None else grasp.result,
                 slipped=bool(slipped), brake_done=bool(brake_done), at_search_pose=bool(at_home),
                 commands=self.commands)
@@ -637,11 +707,6 @@ class RocketCatcher(Node):
                 self.get_logger().info('STOP requested')
                 break
 
-            if arm is None:
-                self.send_zero()
-                eta = None
-                self.get_logger().warn('Stale joint states / wrist TF: zero velocity', throttle_duration_sec=1.0)
-                continue
 
             # ---- reference -> wrist goal -> lab 7 controller
             self.ref = self.grasp_ref.update(t, self.fsm.reference_mode(), rocket.as_dict(), tcp_pose=g_tcp)
@@ -708,11 +773,11 @@ def switch_controllers(controller_type):
         if result.returncode == 0:
             logger.info("Switching controllers successful")
         else:
-            logger.warning(f"Controller switch warning: {result.stderr}")
+            raise RuntimeError(f'Controller switch failed: {result.stderr}')
     except subprocess.TimeoutExpired:
-        logger.error("Controller switch timed out")
+        raise RuntimeError("Controller switch timed out")
     except Exception as e:
-        logger.error(f"Controller switch failed: {e}")
+        raise RuntimeError(f"Controller switch failed: {e}") from e
 
 
 def make_parser():
@@ -724,7 +789,7 @@ def make_parser():
     parser.add_argument('--color', type=str, default=None,
                         help='Push config/rockets/<color>.yaml (or ~/rocket_profiles/<color>.yaml) into process_pointcloud first')
     parser.add_argument('--dry_run', action='store_true',
-                        help='Compute and log everything but publish zero velocity, no controller switch, no gripper calls')
+                        help='Passive diagnostics: no velocity publication, controller switch, or gripper calls')
     parser.add_argument('--track_point', type=str, default='centroid', choices=['centroid', 'top'],
                         help='Track /rocket_pose (centroid) or /rocket_top (top end, steadier when partly out of view)')
     parser.add_argument('--grasp_offset', type=float, default=None,
@@ -753,8 +818,11 @@ def make_parser():
     parser.add_argument('--close_standoff', type=float, default=0.0,
                         help='m, start closing the jaws during APPROACH below this standoff and commit to the try '
                              '(0 = close only at the end). The jaws take ~0.5 s')
+    for option in ('jaw_half_clearance', 'jaw_depth_limit', 'jaw_axial_limit',
+                   'jaw_target_speed_bound', 'jaw_calibration_error'):
+        parser.add_argument('--' + option, type=float, default=0.0)
     parser.add_argument('--rocket_length', type=float, default=0.15, help='m (grasp / slip check region)')
-    parser.add_argument('--unseen_result', type=str, default='holding', choices=['holding', 'missed'],
+    parser.add_argument('--unseen_result', type=str, default='unverified', choices=['unverified', 'missed'],
                         help='grasp check result when the rocket is not in view after the clamp')
     parser.add_argument('--max_retries', type=int, default=5,
                         help="misses in a row before waiting for 'go' (0 = never wait)")
@@ -848,7 +916,7 @@ def main(args=None):
                            ' '.join(f'{k}={v}' for k, v in sorted(vars(parsed_args).items())))
 
     try:
-        if parsed_args.color:
+        if parsed_args.color and not parsed_args.dry_run:
             node.push_color_profile(parsed_args.color)
         node.get_logger().info('Waiting for /joint_states and the wrist TF...')
         node.wait_for_state()
@@ -867,10 +935,12 @@ def main(args=None):
                 time.sleep(0.02)
         except Exception as e:
             logger.error(f"Failed to send zero velocity: {e}")
-        if not parsed_args.dry_run:
-            switch_controllers('default')
-        node.destroy_node()
-        rclpy.shutdown()
+        try:
+            if node.switch_attempted:
+                switch_controllers('default')
+        finally:
+            node.destroy_node()
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':

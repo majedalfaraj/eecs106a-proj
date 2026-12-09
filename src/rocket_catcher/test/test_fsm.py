@@ -13,7 +13,7 @@ DT = 0.01
 
 
 def seen(**kw):
-    base = dict(rocket_valid=True, rocket_age=0.05, detection_rate=1.0, standoff=0.15, gripper='open')
+    base = dict(aligned=True, rocket_valid=True, rocket_age=0.05, detection_rate=1.0, standoff=0.15, gripper='open')
     base.update(kw)
     return FsmInputs(**base)
 
@@ -144,8 +144,8 @@ def test_clamp_and_verify_timeouts_and_missed_grasp():
     c = to_approach()
     c.step(seen(standoff=0.0))
     assert c.fsm.state == CLAMP
-    acts = c.run_until(RETREAT, lambda: seen(standoff=0.0, gripper='closing'))
-    assert c.fsm.time_in_state() == 0.0 and grips(acts) == ['open']
+    acts = c.run_until(STOP, lambda: seen(standoff=0.0, gripper='closing'))
+    assert c.fsm.time_in_state() == 0.0 and grips(acts) == []
     assert c.t == pytest.approx(c.fsm.entered)
     c = to_approach()
     c.step(seen(standoff=0.0))
@@ -226,26 +226,31 @@ def test_gripper_timed_toggles():
     assert not g.request('open', 0.0)
     assert g.request('close', 0.0) and g.state == 'closing' and g.toggles_in_flight == 1
     assert not g.request('close', 0.1)
-    assert not g.tick(0.49) and g.tick(0.5) and g.is_closed()
-    assert not g.on_result(True)
-    assert g.request('open', 1.0) and g.tick(1.4) and g.is_open()
+    assert not g.tick(0.51) and g.state == 'closing'
+    g.on_result(True, 0.6)
+    assert not g.tick(1.09) and g.tick(1.1) and g.is_closed()
+    assert g.request('open', 1.2)
+    g.on_result(True, 1.3)
+    assert g.tick(1.7) and g.is_open()
     with pytest.raises(ValueError):
         g.request('wiggle', 0.0)
     with pytest.raises(ValueError):
         GripperModel('half')
 
 
-def test_gripper_failed_toggle_rolls_back_or_becomes_unknown():
-    g = GripperModel('open')
-    g.request('close', 0.0)
-    assert g.on_result(False) and g.is_open()            # newest in flight: roll back
-    g.request('close', 1.0)
-    g.request('open', 1.1)                               # second toggle while the first is in flight
-    assert g.toggles_in_flight == 2
-    assert g.on_result(False) and g.state == 'unknown'   # parity lost
-    assert not g.request('close', 2.0)                   # never close blind
-    assert g.request('open', 2.0) and g.tick(3.0) and g.is_open()   # opening from unknown is assumed
-    assert not g.on_result(True)                         # nothing pending is fine
+def test_failed_and_timed_out_toggle_latch_unknown():
+    for timeout in (False, True):
+        g = GripperModel('open')
+        assert g.request('close', 0)
+        assert not g.request('open', 0.2)
+        if timeout:
+            assert g.tick(2.1)
+        else:
+            assert g.on_result(False)
+        assert g.state == 'unknown'
+        assert not g.request('open', 3)
+        assert not g.request('close', 3)
+        assert not g.on_result(True)
 
 
 # ----------------------------------------------------------------------------- jaw region / checks
@@ -289,7 +294,7 @@ def test_grasp_check_outcomes():
     assert res.result == 'missed' and 'spread' in res.reason
     gc.start(4.0, reg)
     gc.add(3.9, [0, 0, 0])                                # before the window: ignored
-    assert gc.update(4.5).result == 'holding'             # unseen -> unseen_result
+    assert gc.update(4.5).result == 'unverified'             # unseen -> unseen_result
     gm = GraspCheck(unseen_result='missed')
     gm.start(0.0, reg)
     assert gm.update(1.0).result == 'missed'
@@ -319,11 +324,14 @@ def test_early_close_commits_the_approach():
     assert grips(c.step(seen(standoff=0.06))) == []
     acts = c.step(seen(standoff=0.035))
     assert grips(acts) == ['close'] and c.fsm.state == APPROACH
-    # committed: neither an abort nor a lost rocket ends it while the jaws close
-    assert transitions(c.step(seen(standoff=0.02, gripper='closing', abort=True))) == []
-    assert transitions(c.step(seen(standoff=0.01, gripper='closing', rocket_valid=False), dt=0.7)) == []
-    acts = c.step(seen(standoff=0.002, gripper='closing'))
-    assert transitions(acts) == [CLAMP] and grips(acts) == ['close']    # GripperModel ignores the 2nd close
+    acts = c.step(seen(standoff=0.02, gripper='closing', abort=True))
+    assert transitions(acts) == [STOP] and grips(acts) == []
+    c = to_approach(CatcherFSM(FsmParams(close_standoff=0.04)))
+    for distance in (0.035, 0.002):
+        assert not grips(c.step(seen(standoff=distance, aligned=False)))
+        assert c.fsm.state == APPROACH
+    acts = c.step(seen(standoff=0.002, abort=True))
+    assert transitions(acts) == [RETREAT] and not grips(acts)
     # off by default: no early close
     c = to_approach()
     assert grips(c.step(seen(standoff=0.01))) == []

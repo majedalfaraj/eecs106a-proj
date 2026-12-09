@@ -9,9 +9,7 @@
 #     centroid + optional PCA axis, and a push-back of the visible surface onto the body axis;
 #   * only the color inliers are transformed to base_link (numpy R p + t with the same TF) instead of
 #     do_transform_cloud on the whole cloud (~400k points per frame), for speed;
-#   * the TF is looked up at the cloud stamp (tf_at_stamp, falls back to the latest TF like the lab),
-#     because the camera moves with the arm while it tracks (ASSUMPTION: worth it; set false to get
-#     exactly the lab's Time() lookup);
+#   * control detections require a transform at the acquisition stamp; drops are counted;
 #   * outputs: /rocket_pose (centroid), /rocket_top (top end), /rocket_axis (PCA axis, only when the
 #     cloud is elongated), /rocket_points (inliers) and /rocket_markers + /filter_planes;
 #   * tripod camera (bringup tripod:=true runs a second copy): cloud_topic picks the camera, topic_prefix
@@ -44,7 +42,6 @@ from rocket_catcher import perception_core as pcore
 INT_PARAMS = ('rocket_h_min', 'rocket_h_max', 'rocket_s_min', 'rocket_v_min', 'rocket_min_points')
 FLOAT_PARAMS = ('min_x', 'max_x', 'min_y', 'max_y', 'min_z', 'max_z', 'cluster_radius', 'pushback',
                 'min_elongation')
-BOOL_PARAMS = ('tf_at_stamp',)
 
 
 class RealSensePCSubscriber(Node):
@@ -75,7 +72,6 @@ class RealSensePCSubscriber(Node):
         self.cluster_radius = float(self.declare_parameter('cluster_radius', 0.12).value)
         self.pushback = float(self.declare_parameter('pushback', 0.015).value)
         self.min_elongation = float(self.declare_parameter('min_elongation', 2.0).value)
-        self.tf_at_stamp = bool(self.declare_parameter('tf_at_stamp', True).value)
         self.add_on_set_parameters_callback(self._on_parameter_update)
 
         self.debug_image = bool(self.declare_parameter('debug_image', False).value)
@@ -94,7 +90,9 @@ class RealSensePCSubscriber(Node):
         self.bounds_pub = self.create_publisher(MarkerArray, prefix + '/filter_planes', 1)
 
         self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.tf_node = rclpy.create_node(self.get_name() + '_tf', use_global_arguments=False)
+        self.tf_listener = TransformListener(self.tf_buffer, self.tf_node, spin_thread=True)
+        self.tf_drops = 0
 
         # Subscribers
         self.pc_sub = self.create_subscription(
@@ -114,14 +112,11 @@ class RealSensePCSubscriber(Node):
         self.get_logger().info("Subscribed to PointCloud2 topic and marker publisher ready")
 
     def lookup(self, source_frame, stamp):
-        """TF target <- source at the cloud stamp (short wait), else the latest one (lab 5: Time())."""
-        if self.tf_at_stamp:
-            try:
-                return self.tf_buffer.lookup_transform(self.target_frame, source_frame, Time.from_msg(stamp),
-                                                       timeout=Duration(seconds=0.03))
-            except TransformException:
-                pass
-        return self.tf_buffer.lookup_transform(self.target_frame, source_frame, Time())
+        """Use the transform at acquisition; a missing transform is a dropped frame."""
+        if stamp.sec == 0 and stamp.nanosec == 0:
+            raise TransformException('missing acquisition stamp')
+        return self.tf_buffer.lookup_transform(self.target_frame, source_frame, Time.from_msg(stamp),
+                                               timeout=Duration(seconds=0.03))
 
     def pointcloud_callback(self, msg: PointCloud2):
         source_frame = msg.header.frame_id
@@ -130,7 +125,10 @@ class RealSensePCSubscriber(Node):
             try:
                 tf = self.lookup(source_frame, msg.header.stamp)
             except TransformException as ex:
-                self.get_logger().warn(f'Could not transform {source_frame} to {self.target_frame}: {ex}',
+                self.tf_drops += 1
+                self.rocket_points_pub.publish(pc2.create_cloud_xyz32(
+                    Header(stamp=msg.header.stamp, frame_id=self.target_frame), []))
+                self.get_logger().warn(f'TF drops={self.tf_drops}; could not transform {source_frame} to {self.target_frame}: {ex}',
                                        throttle_duration_sec=2.0)
                 return
             tr, rot = tf.transform.translation, tf.transform.rotation
@@ -322,8 +320,6 @@ class RealSensePCSubscriber(Node):
                 new[param.name] = float(param.value)
             elif param.name in INT_PARAMS and param.type_ == Parameter.Type.INTEGER:
                 new[param.name] = int(param.value)
-            elif param.name in BOOL_PARAMS and param.type_ == Parameter.Type.BOOL:
-                new[param.name] = bool(param.value)
 
         for lo, hi in (('min_x', 'max_x'), ('min_y', 'max_y'), ('min_z', 'max_z')):
             if new.get(lo, getattr(self, lo)) > new.get(hi, getattr(self, hi)):

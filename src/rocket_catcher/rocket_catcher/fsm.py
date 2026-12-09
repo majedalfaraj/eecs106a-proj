@@ -54,9 +54,8 @@ class GripperModel:
     position feedback, so we count toggles and time the motion (close_time / open_time are PLACEHOLDERS:
     film the jaws and measure).
 
-    request(kind, t) returns True when a toggle must be sent. on_result(ok, t) reports the service answer;
-    a failed toggle is rolled back if it was the newest one in flight, otherwise the parity is lost and the
-    state becomes 'unknown' (an open request from 'unknown' toggles and ASSUMES the jaws end up open)."""
+    Serialize toggle requests. After acknowledgment, allow time for jaw travel.
+    A missing or failed response leaves the physical jaw state unknown."""
 
     def __init__(self, initial_state='open', close_time=0.6, open_time=0.6):
         if initial_state not in ('open', 'closed', 'unknown'):
@@ -65,7 +64,7 @@ class GripperModel:
         self.close_time = float(close_time)
         self.open_time = float(open_time)
         self._t_motion = None
-        self._pending = deque()        # (prev_state, prev_t_motion) per toggle in flight, oldest first
+        self._pending = deque()        # at most one outstanding request
 
     @property
     def toggles_in_flight(self):
@@ -78,42 +77,33 @@ class GripperModel:
         return self.state == 'closed'
 
     def request(self, kind, t):
-        """kind 'open' or 'close'. Returns True if a toggle is needed (and starts the timed motion)."""
-        if kind == 'open':
-            if self.state in ('open', 'opening'):
-                return False
-            self._start('opening', t)
-            return True
-        if kind == 'close':
-            if self.state in ('closed', 'closing', 'unknown'):   # never close blind from 'unknown'
-                return False
-            self._start('closing', t)
-            return True
-        raise ValueError(f'unknown gripper request {kind!r}')
-
-    def _start(self, new_state, t):
-        self._pending.append((self.state, self._t_motion))
-        self.state = new_state
+        if kind not in ('open', 'close'):
+            raise ValueError(f'unknown gripper request {kind!r}')
+        required = 'closed' if kind == 'open' else 'open'
+        if self._pending or self.state != required:
+            return False
+        self._pending.append(kind)
+        self.state = 'opening' if kind == 'open' else 'closing'
         self._t_motion = float(t)
-
-    def on_result(self, ok, t=None):
-        """Answer of the oldest toggle in flight. Returns True if the state changed."""
-        if not self._pending:
-            return False
-        prev_state, prev_t = self._pending.popleft()
-        if ok:
-            return False
-        if self._pending:                    # newer toggles were sent after the failed one: parity lost
-            self._pending.clear()
-            self.state = 'unknown'
-            self._t_motion = None
-        else:
-            self.state = prev_state
-            self._t_motion = prev_t
         return True
 
+    def on_result(self, ok, t=None):
+        if not self._pending:
+            return False
+        self._pending.clear()
+        if not ok:
+            self.state = 'unknown'
+            return True
+        if t is not None:
+            self._t_motion = float(t)
+        return False
+
     def tick(self, t):
-        """Finish timed motions. Returns True if the state changed."""
+        if self._pending:
+            if t - self._t_motion >= 2.0:
+                self.on_result(False)
+                return True
+            return False
         if self.state == 'closing' and t - self._t_motion + 1e-9 >= self.close_time:
             self.state, self._t_motion = 'closed', None
             return True
@@ -172,7 +162,7 @@ def make_jaw_region(approach_axis, closing_axis, grasp_offset, R_base_tcp, rocke
 
 @dataclass
 class GraspResult:
-    result: str            # 'holding' or 'missed'
+    result: str            # holding, missed, or unverified
     reason: str = ''
     samples: int = 0
     error: float = float('nan')     # distance of the mean point off the held axis (m)
@@ -185,16 +175,12 @@ class GraspCheck:
     Every /rocket_pose in the window, expressed in the tcp frame (p_tcp = g_base_tcp^-1 p), is tested:
         enough samples:   holding <=> mean inside the jaw region (hold_tol) and RMS spread < spread_tol
                           (a clamped rocket moves WITH the gripper, so it sits still in the tcp frame)
-        too few samples:  unseen_result (default 'holding').
-    ASSUMPTION behind unseen_result: with the lab camera mount a HELD rocket is closer to the camera than
-    the RealSense minimum depth (and partly outside the color image), so seeing nothing is the normal
-    outcome of a good grasp, while a missed rocket usually swings away into view. A miss that stays out of
-    view is then caught by the slip watch once the rocket shows up outside the jaws."""
+        too few samples: unverified by default. Inspect the jaws before restarting."""
 
     def __init__(self, verify_window=0.4, hold_tol=0.03, spread_tol=0.015, min_samples=3,
-                 unseen_result='holding'):
-        if unseen_result not in ('holding', 'missed'):
-            raise ValueError("unseen_result must be 'holding' or 'missed'")
+                 unseen_result='unverified'):
+        if unseen_result not in ('unverified', 'missed'):
+            raise ValueError("unseen_result must be 'unverified' or 'missed'")
         self.verify_window = float(verify_window)
         self.hold_tol = float(hold_tol)
         self.spread_tol = float(spread_tol)
@@ -313,6 +299,7 @@ class FsmInputs:
     rocket_valid: bool = False
     rocket_age: float = float('inf')
     detection_rate: float = 0.0
+    aligned: bool = False
     ready: bool = False
     abort: bool = False
     standoff: float = float('nan')
@@ -385,7 +372,7 @@ class CatcherFSM:
         if self.state == STOP:
             return actions
         if CMD_STOP in cmds:
-            return actions + self._go(STOP, 'operator stop', None)
+            return self._go(STOP, 'operator stop', None)
         if CMD_GO in cmds:
             if self.state == SEARCH and self.waiting_for_go:
                 actions.append(('info', "operator 'go': searching again"))
@@ -421,24 +408,28 @@ class CatcherFSM:
                     return actions + self._go(APPROACH, 'readiness: ready, no slow moment found: going anyway',
                                               None)
         elif s == APPROACH:
+            if i.abort:
+                if i.gripper in ('closing', 'closed'):
+                    return self._go(STOP, 'abort after close request; inspect jaws', None)
+                return self._go(RETREAT, 'readiness: abort', MISS)
             closing = self.p.close_standoff > 0.0 and i.gripper in ('closing', 'closed')
-            if (self.p.close_standoff > 0.0 and i.gripper == 'open' and np.isfinite(i.standoff)
+            if (i.aligned and self.p.close_standoff > 0.0 and i.gripper == 'open' and np.isfinite(i.standoff)
                     and i.standoff < self.p.close_standoff):
                 actions.append(('gripper', 'close'))
                 actions.append(('info', f'closing early at standoff {i.standoff:.3f} (committed)'))
                 closing = True
             if closing:
                 if np.isfinite(i.standoff) and i.standoff <= self.p.standoff_eps:
+                    if i.gripper == 'open':
+                        return actions  # early close was requested on this tick
                     return actions + self._go(CLAMP, 'standoff closed (jaws already closing)', None)
                 if self.time_in_state() >= self.p.approach_timeout:
-                    return actions + self._go(RETREAT, 'approach timeout', MISS)
+                    return self._go(STOP, 'approach timeout after close; inspect jaws', None)
                 return actions
-            if i.abort:
-                return actions + self._go(RETREAT, 'readiness: abort', MISS)
             blind = np.isfinite(i.standoff) and i.standoff < self.p.blind_standoff
             if not blind and self._lost(self.p.lost_timeout_approach):
                 return actions + self._go(SEARCH, 'rocket lost during approach', None)
-            if np.isfinite(i.standoff) and i.standoff <= self.p.standoff_eps:
+            if i.aligned and np.isfinite(i.standoff) and i.standoff <= self.p.standoff_eps:
                 return actions + self._go(CLAMP, 'standoff closed', None)
             if self.time_in_state() >= self.p.approach_timeout:
                 return actions + self._go(RETREAT, 'approach timeout', MISS)
@@ -446,8 +437,10 @@ class CatcherFSM:
             if i.gripper == 'closed':
                 return actions + self._go(VERIFY, 'gripper closed (timed)', None)
             if self.time_in_state() >= self.p.clamp_timeout:
-                return actions + self._go(RETREAT, 'clamp timeout', MISS)
+                return self._go(STOP, 'clamp timeout; inspect jaws', None)
         elif s == VERIFY:
+            if i.grasp_result == 'unverified':
+                return self._go(STOP, 'unverified grasp; inspect jaws', None)
             if i.grasp_result == 'holding':
                 return actions + self._go(BRAKE, 'grasp verified', None)
             if i.grasp_result == 'missed':
@@ -503,7 +496,7 @@ class CatcherFSM:
         self.state = target
         self.entered = self._t
         actions = [('transition', source, target, reason)]
-        if target == CLAMP:
+        if target == CLAMP and self._in.gripper == 'open':
             actions.append(('gripper', 'close'))
         if target in (RETREAT, SEARCH, TRACK) and self._in.gripper != 'open':
             actions.append(('gripper', 'open'))

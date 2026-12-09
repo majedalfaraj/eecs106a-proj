@@ -101,12 +101,13 @@ class RocketStateEstimate:
     prediction_horizon: float = 0.0
     n_points: int = 0
     fit_order: int = 0                  # 0 const position, 1 const velocity, 2 acceleration on >= 1 axis
+    measurement_stamp: float = float('nan')
     measured_position: np.ndarray = None
     model: str = 'poly'                 # 'swing' when the swing model predicted x, y
 
     def as_dict(self):
         """The dict GraspReference.update / ReadinessMonitor.update take."""
-        return dict(valid=self.valid, position=self.position, velocity=self.velocity, axis=self.axis,
+        return dict(valid=self.valid, measurement_stamp=self.measurement_stamp, prediction_stamp=self.stamp, position=self.position, velocity=self.velocity, axis=self.axis,
                     angular_velocity=self.angular_velocity, measurement_age=self.measurement_age,
                     detection_rate=self.detection_rate, fit_residual=self.fit_residual, n_points=self.n_points)
 
@@ -436,6 +437,7 @@ class RocketEstimator:
         out = RocketStateEstimate()
         out.detection_rate = self.detection_rate(t_now)
         if self._last_accepted_t is not None:
+            out.measurement_stamp = self._last_accepted_t
             out.measurement_age = max(0.0, t_now - self._last_accepted_t)
             if out.measurement_age > self.p.reset_after and self._window:
                 self.reset()

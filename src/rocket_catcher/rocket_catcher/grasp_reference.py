@@ -433,7 +433,11 @@ class GraspReference:
         last = self._last_rocket
         v = np.asarray(last.get('velocity', np.zeros(3)), dtype=float)
         h = 0.0 if self._last_rocket_t is None else min(max(t - self._last_rocket_t, 0.0), self.blind_extrapolation)
-        moving = h < self.blind_extrapolation
+        budget = self.blind_extrapolation
+        if 'measurement_stamp' in last:
+            budget = max(0.0, last['measurement_stamp'] + budget - last['prediction_stamp'])
+            h = min(h, budget)
+        moving = h < budget
         return dict(last, position=np.asarray(last['position'], dtype=float) + v * h,
                     velocity=v if moving else np.zeros(3), angular_velocity=np.zeros(3), valid=True)
 

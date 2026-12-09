@@ -39,7 +39,7 @@ fit_residual_max: 0.05    # m, scatter of the rocket position (was 0.02)
 hold_time: 0.0            # s, all checks passing this long (was 0.3); 0 = go on the first good tick
 max_retries: 0            # misses in a row before waiting for 'g' (0 = never wait)
 retrack: 1                # 1 = after a miss, track again right away (no trip home); 0 = go home first
-unseen_result: holding    # holding | missed: grasp check result when the rocket is hidden after the clamp
+unseen_result: unverified    # unverified | missed: grasp check result when the rocket is hidden after the clamp
 
 # --- workspace (base_link, m); where grasp_tcp may go. Not measured yet (computer sits at y ~ 0.875) ---
 workspace_min: [-0.60, 0.15, 0.00]
@@ -80,3 +80,10 @@ speed_slider: 0.5         # pendant speed slider set at startup (0-1], null = le
 Kp: 7.0                   # lab 7 value; first runs on a new setup: main --Kp 3
 Kd: 0.0                   # lab 7 used 2 * 0.1 (null); its kick on every detection step shook the arm (Dec 4)
 Ki: null                  # null = 1 / 0.1 (lab 7)
+
+# Wrist grasp envelope. Zero keeps the system in tracking mode until measured.
+jaw_half_clearance: 0.0  # (open gap - rocket diameter) / 2, m
+jaw_depth_limit: 0.0     # usable half-depth about the target between the fingers, m
+jaw_axial_limit: 0.0     # allowed error along the body before losing the graspable section, m
+jaw_target_speed_bound: 0.0  # conservative upper bound for trial motion, m/s
+jaw_calibration_error: 0.0   # measured upper bound on localization + TCP error, m
