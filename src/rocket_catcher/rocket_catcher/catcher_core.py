@@ -68,7 +68,7 @@ class CoreParams:
     standoff: float = 0.20             # m, hover distance d0 (camera ~0.33 m from the rocket)
     blind_distance: float = 0.07       # m, below this standoff the wrist depth is expected to drop out
     lead: float = 0.15                 # s, the reference uses the estimate this far ahead (arm lag)
-    t_min: float = 0.9                 # s, shortest move-in (main default; was 1.2 there until Dec 9)
+    t_min: float = 1.2                 # s, shortest move-in (main default; 0.9 faulted C306A3 in the lab, Dec 9)
     t_max: float = 1.4                 # s, longest move-in worth trying
     back_time: float = 0.6             # s to back off to hover after a skipped close or a release
     swing_amplitude: float = 0.10      # m, A for the motion budget (same as TrackerParams)
@@ -97,8 +97,7 @@ class CoreParams:
     hover_ff_deadband: float = 0.05    # m/s, TRACK: estimated rocket speed below this is not fed forward
     push_through: float = 0.05       # m, the push ends this far PAST the jaw centre (lab Dec 8: it stopped
                                        # ~1 inch short and closed on air; jaw opening assumed 5 cm deep)
-    push_speed: float = 0.15         # m/s faster than the rocket at the jaw centre and after it (palm push;
-                                     # 0.08 until Dec 9: the last part crept while a hand-moved rocket wandered)
+    push_speed: float = 0.08         # m/s faster than the rocket at the jaw centre and after it (palm push)
     close_lead: float = 0.0          # (unused since Dec 9: see close_depth)
     close_depth: float = 0.015       # m the jaw centre must be PAST the rocket (measured arm vs estimate) to close
     back_dist: float = 0.15          # m, after the close: back off (jaws closed) so a missed rocket is > 0.195 m
@@ -110,9 +109,9 @@ class CoreParams:
                                      # (a turning point of a side swing; along the approach the push absorbs it)
     turn_wait: float = 2.0           # s after the other go checks first passed (in this TRACK) without such a
                                      # moment: go on the normal rule anyway
-    approach_speed_gain: float = 1.4   # APPROACH / CLOSE only: v_max x this (lab Dec 9: "snappier, more aggression
+    approach_speed_gain: float = 1.0   # OFF (1.4 / 1.35 faulted C306A3 on a go, lab Dec 9 9:30 AM). APPROACH / CLOSE only: v_max x this (lab Dec 9: "snappier, more aggression
                                        # ONLY on that last part"); hover tracking keeps v_max / a_max
-    approach_accel_gain: float = 1.35  # APPROACH / CLOSE only: a_max x this (0.4 / 1.2 -> 0.56 / 1.62); main raises
+    approach_accel_gain: float = 1.0   # OFF. APPROACH / CLOSE only: a_max x this (0.4 / 1.2 -> 0.56 / 1.62); main raises
                                        # its joint acceleration cap by the same factor, at most to 4 rad/s^2
     lost_back: float = 0.10            # m, TRACK with the rocket lost: back off this far along -n (wider view:
                                        # the D435i sees ~0.65 m across at 0.34 m, ~0.85 m at 0.44 m) ...

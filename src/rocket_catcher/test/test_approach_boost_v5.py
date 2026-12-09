@@ -1,7 +1,7 @@
 """Lab Dec 9: (1) a hand-moved rocket left the view, the arm held still, went home after 1.5 s and never saw it
 again -> lost_hold 3 s and a 10 cm back-off for a wider view first; (2) "snappier, more aggression ONLY on that
-last part" -> APPROACH / CLOSE run at approach_speed_gain x v_max and approach_accel_gain x a_max, hover
-tracking keeps the base limits."""
+last part" -> approach_speed_gain / approach_accel_gain (APPROACH / CLOSE only); that faulted C306A3 on a go in
+the lab (9:30 AM), so the gains are 1.0 (off) again."""
 
 import numpy as np
 
@@ -37,20 +37,23 @@ def run(T, see_until=1e9, seed=0, **kw):
     return core, log
 
 
-def test_only_the_approach_is_boosted():
-    core, log = run(6.0)
-    states = [s for _, s, *_ in log]
-    assert 'APPROACH' in states
+def test_no_approach_boost_by_default():
+    # the 1.4 / 1.35 approach boost with t_min 0.9 faulted C306A3 on a go (lab Dec 9, 9:30 AM): off again
+    core, log = run(6.0, t_min=1.2)
+    assert 'APPROACH' in [s for _, s, *_ in log]
+    for _, s, sg, ag, vm, am, _, _ in log:
+        assert sg == 1.0 and ag == 1.0 and abs(vm - 0.4) < 1e-9 and abs(am - 1.2) < 1e-9
+    assert abs(core.T_go - 1.2) < 1e-6
+    assert CoreParams().t_min == 1.2 and CoreParams().push_speed == 0.08
+
+
+def test_approach_boost_switch_only_touches_the_approach():
+    core, log = run(6.0, t_min=0.9, approach_speed_gain=1.4, approach_accel_gain=1.35)
     for _, s, sg, ag, vm, am, _, _ in log:
         if s in ('APPROACH', 'CLOSE'):
-            assert sg == 1.4 and ag == 1.35
-            assert abs(vm - 0.56) < 1e-9 and abs(am - 1.62) < 1e-9
+            assert sg == 1.4 and abs(vm - 0.56) < 1e-9 and abs(am - 1.62) < 1e-9
         else:
-            assert sg == 1.0 and ag == 1.0
-            assert abs(vm - 0.4) < 1e-9 and abs(am - 1.2) < 1e-9
-    # the move-in budget uses the approach limits: t_min 0.9 binds (0.20 m at 0.56 / 1.62 needs 0.84 s;
-    # at the hover limits 0.4 / 1.2 it would need 0.98 s)
-    assert abs(core.T_go - 0.9) < 1e-6
+            assert sg == 1.0 and abs(vm - 0.4) < 1e-9 and abs(am - 1.2) < 1e-9
 
 
 def test_lost_rocket_backs_off_then_goes_home_after_3_s():

@@ -17,7 +17,7 @@ standoff: 0.20            # m, hover distance (camera ~0.33 m from the rocket, a
 blind_distance: 0.07      # m, wrist depth expected to drop out below this standoff (848x480 min-Z 0.195 m
                           # minus the camera's 0.126 m to the jaw axis)
 lead: 0.15                # s, reference uses the estimate this far ahead (arm lag; was 0.05, always behind)
-t_min: 0.9                # s, shortest move-in (Dec 9: 1.2 -> 0.9, approach runs at 1.4 x v_max, 1.35 x a_max)
+t_min: 1.2                # s, shortest move-in (0.9 with a faster approach faulted C306A3, lab Dec 9)
 t_max: 2.0                # s, longest move-in worth trying
 back_time: 0.6            # s to back off to hover after a skipped close / release
 swing_amplitude: 0.10     # m, MEASURE: half the side-to-side travel of the swings you will make

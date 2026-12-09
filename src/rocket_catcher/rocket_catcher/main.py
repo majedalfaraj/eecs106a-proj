@@ -527,7 +527,7 @@ def make_parser():
     p.add_argument('--standoff', type=float, default=0.20, help='m, hover distance')
     p.add_argument('--blind_distance', type=float, default=0.07, help='m, standoff where wrist depth drops out')
     p.add_argument('--lead', type=float, default=0.15, help='s, reference uses the estimate this far ahead')
-    p.add_argument('--t_min', type=float, default=0.9, help='s, shortest move-in')
+    p.add_argument('--t_min', type=float, default=1.2, help='s, shortest move-in')
     p.add_argument('--t_max', type=float, default=2.0, help='s, longest move-in worth trying')
     p.add_argument('--back_time', type=float, default=0.6)
     p.add_argument('--swing_amplitude', type=float, default=0.10, help='m, MEASURE')
