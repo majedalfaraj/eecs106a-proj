@@ -57,7 +57,8 @@ SAFETY_MODES = {1: 'NORMAL', 2: 'REDUCED', 3: 'PROTECTIVE_STOP', 4: 'RECOVERY', 
                 6: 'SYSTEM_EMERGENCY_STOP', 7: 'ROBOT_EMERGENCY_STOP', 8: 'VIOLATION', 9: 'FAULT',
                 10: 'VALIDATE_JOINT_ID', 11: 'UNDEFINED', 12: 'AUTOMATIC_MODE_SAFEGUARD_STOP',
                 13: 'SYSTEM_THREE_POSITION_ENABLING_STOP'}
-from .fsm import GripperModel
+from .fsm import (GRIPPER_STATE_FILE, GripperModel, find_open_service, jaw_word, read_jaw_record,
+                  write_jaw_record)
 from .fsm_v5 import STOP, FsmV5Params
 from .kf_tracker import TrackerParams
 from .kinematics import UR7E_TWISTS, quat_to_rot, rot_to_quat, spatial_twist
@@ -351,6 +352,7 @@ class RocketCatcherV5(Node):
         self.gripper_cli.call_async(Trigger.Request()).add_done_callback(self._on_toggle_done)
 
     def _on_toggle_done(self, future):
+        res = None
         try:
             res = future.result()
             ok = res is not None and res.success
@@ -360,6 +362,64 @@ class RocketCatcherV5(Node):
         self.core.gripper.on_result(ok)
         if not ok:
             self.get_logger().warn(f'Gripper toggle FAILED, jaws now {self.core.gripper.state}')
+        # remember the jaw state for the next --pose (the gripper's own answer wins over our toggle count)
+        g = self.core.gripper.state
+        model = 'closed' if g in ('closing', 'closed') else ('open' if g in ('opening', 'open') else None)
+        write_jaw_record(jaw_word(getattr(res, 'message', '')) or model)
+
+    def _toggle_sync(self, timeout=5.0):
+        """One /toggle_gripper call, waited for (before the control loop only). Returns (ok, message)."""
+        if not self.gripper_cli.wait_for_service(timeout_sec=timeout):
+            return False, '/toggle_gripper not available'
+        fut = self.gripper_cli.call_async(Trigger.Request())
+        rclpy.spin_until_future_complete(self, fut, timeout_sec=timeout)
+        res = fut.result() if fut.done() else None
+        return (res is not None and res.success), (res.message if res is not None else 'no answer')
+
+    def open_gripper_for_pose(self):
+        """--pose: make sure the jaws are OPEN without blindly toggling them (Majed, Dec 9).
+        1. an explicit open-only gripper service, if the driver has one -> call it;
+        2. else the last state main recorded (~/.rocket_gripper_state, written on every toggle, using the
+           gripper's own answer text when it says opened/closed): toggle ONLY if it says closed;
+        3. unknown -> do nothing and say how to open by hand."""
+        log = self.get_logger()
+        if self.args.dry_run:
+            log.info('[dry_run] --pose: not touching the gripper')
+            return
+        name = find_open_service(self.get_service_names_and_types())
+        if name is not None:
+            cli = self.create_client(Trigger, name)
+            ok = False
+            if cli.wait_for_service(timeout_sec=3.0):
+                fut = cli.call_async(Trigger.Request())
+                rclpy.spin_until_future_complete(self, fut, timeout_sec=5.0)
+                ok = fut.done() and fut.result() is not None and fut.result().success
+            log.info(f'--pose: gripper opened with {name}' if ok else f'--pose: {name} failed')
+            if ok:
+                write_jaw_record('open')
+                self.core.gripper.state = 'open'
+                return
+        state, when = read_jaw_record()
+        age = f', recorded {(time.time() - when) / 60:.0f} min ago' if when else ''
+        if state == 'open':
+            log.info(f'--pose: jaws already open (last state main sent{age}): not toggling')
+            self.core.gripper.state = 'open'
+            return
+        if state is None:
+            log.warn(f'--pose: jaw state unknown (no {GRIPPER_STATE_FILE} yet): NOT toggling. If they are closed: '
+                     'ros2 service call /toggle_gripper std_srvs/srv/Trigger')
+            return
+        log.info(f'--pose: jaws closed (last state main sent{age}): opening (one toggle)')
+        ok, msg = self._toggle_sync()
+        if ok and jaw_word(msg) == 'closed':       # the record was wrong: they were open and just closed
+            log.warn(f'--pose: gripper says {msg!r}: they were open, toggling back')
+            ok, msg = self._toggle_sync()
+        if ok:
+            write_jaw_record(jaw_word(msg) or 'open')
+            self.core.gripper.state = 'open'
+            log.info(f'--pose: gripper open ({msg})' if msg else '--pose: gripper open')
+        else:
+            log.error(f'--pose: could not open the gripper ({msg})')
 
     def set_speed_slider(self, fraction):
         """Set the pendant speed slider ONCE at startup to a fixed value (never adjusted while running, and the
@@ -505,6 +565,7 @@ class RocketCatcherV5(Node):
 
     def run(self):
         if self.args.pose:
+            self.open_gripper_for_pose()
             self.go_to_saved_pose(self.args.pose)
         if not self.args.dry_run:
             switch_controllers('pid')
@@ -631,8 +692,9 @@ def make_parser():
     p.add_argument('--print_velocities', action='store_true')
     p.add_argument('--color', type=str, default=None, help='push ~/rocket_profiles/<color>.yaml at startup')
     p.add_argument('--pose', type=str, nargs='?', const='start', default=None,
-                   help='first move to this pose saved with `ros2 run rocket_catcher pose save <name>` '
-                        '(--pose alone = start); skipped with a warning if it is not saved')
+                   help='first open the jaws (never a blind toggle: see open_gripper_for_pose), then move to '
+                        'this pose saved with `ros2 run rocket_catcher pose save <name>` '
+                        '(--pose alone = start); the move is skipped with a warning if it is not saved')
     # where to grab
     p.add_argument('--grasp_percentile', type=float, default=25.0, help='% of the rocket length from the bottom')
     p.add_argument('--rocket_length', type=float, default=0.165)

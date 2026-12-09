@@ -34,6 +34,7 @@ Smooth starts (lab Dec 8: "super jerky, hit a joint limit almost instantly"):
     joint-level sim (a wrist flip; the real arm stopped at a joint limit).
 """
 import math
+from collections import deque
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -105,6 +106,14 @@ class CoreParams:
     back_check_time: float = 0.8     # s for that back-off
     look_time: float = 0.5           # s watching after it
     miss_dist: float = 0.06          # m, rocket seen farther than this from the jaws = missed
+    # continuous miss watch (Majed, Dec 9): from the close (VERIFY) through BRAKE / HOLD until d or r, a rocket
+    # seen MOVING away from the jaws = not caught -> open and retry (same as r). See MissWatch.
+    watch_window: float = 1.0        # s of detections looked at
+    watch_points: int = 5            # at least this many of them farther than watch_far from the jaws
+    watch_far: float = 0.08          # m
+    watch_travel: float = 0.08       # m the rocket moved relative to the jaws (early vs late third) in the window
+    watch_max: float = 0.8           # m, points farther than this are background, not the rocket on its line
+    watch_confirm: int = 3           # that many new detections in a row (one noisy frame never fires)
     turn_speed: float = 1e9          # OFF (no gain in the sim, Dec 9). m/s, go when the rocket's predicted SIDEWAYS speed at arrival is below this
                                      # (a turning point of a side swing; along the approach the push absorbs it)
     turn_wait: float = 2.0           # s after the other go checks first passed (in this TRACK) without such a
@@ -151,6 +160,9 @@ class CatcherCore:
         self.fsm = CatcherFsmV5(self.fp)
         self.verify = VerifyV5()
         self.slip = SlipWatch()
+        self.mwatch = MissWatch(self.cp.watch_window, self.cp.watch_points, self.cp.watch_far,
+                                self.cp.watch_travel, self.cp.watch_max, self.cp.watch_confirm)
+        self._arm_hist = deque()    # (t, p, R) of the last ~1 s, to put detections in the jaw frame AT their stamp
         self.region = None
         self.omega = math.sqrt(9.81 / self.cp.line_length)
         self.wmin = np.asarray(self.cp.workspace_min, dtype=float)
@@ -421,6 +433,10 @@ class CatcherCore:
             self._tops, self._trips = [], []
             return
         R, p = arm['R'], arm['p']
+        self._arm_hist.append((float(t), np.asarray(p, dtype=float).copy(), np.asarray(R, dtype=float).copy()))
+        while self._arm_hist and self._arm_hist[0][0] < t - 1.0:
+            self._arm_hist.popleft()
+        watching = self.fsm.state in (VERIFY, BRAKE, HOLD)
         for tm, top in self._tops:
             p_tcp = R.T @ (top - p)
             if self.fsm.state == VERIFY and self.bcheck is not None:
@@ -429,10 +445,22 @@ class CatcherCore:
                 self.bcheck.add(tm, float(np.linalg.norm(g - p)))
             if self.fsm.state in (BRAKE, HOLD):
                 self.slip.add(tm, p_tcp)
+            if watching:
+                g = grasp_point_from_top(top, self.axisf.axis(tm), self.cp.rocket_length, self.cp.grasp_percentile,
+                                         self.cp.top_percentile)
+                ps, Rs = self._arm_at(tm, p, R)
+                self.mwatch.add(tm, Rs.T @ (g - ps))
         for tm, xy in self._trips:
             if self.tracker.offset_ok():
                 self.verify.add_tripod(tm, float(np.linalg.norm(xy + self.tracker.offset - p[:2])))
         self._tops, self._trips = [], []
+
+    def _arm_at(self, tm, p, R):
+        """Arm pose (p, R) closest in time to tm (a detection stamp, ~0.1 s old), else the current one."""
+        if not self._arm_hist:
+            return p, R
+        _, ps, Rs = min(self._arm_hist, key=lambda h: abs(h[0] - tm))
+        return ps, Rs
 
     # ------------------------------------------------------------------ one tick
     def tick(self, t, dt, arm):
@@ -446,6 +474,17 @@ class CatcherCore:
         # no slip watch any more (lab Dec 8, 11:50 PM: it 'saw' a slip 0.18 s after the back-off check said held
         # and dropped a real catch; a held rocket is too close for the camera to see). Held = held until 'r'.
         slipped = False
+        # continuous miss watch instead (Majed, Dec 9): only a rocket seen clearly MOVING relative to the jaws
+        # (>= 8 cm within 1 s, > 8 cm away, 3 detections in a row) counts; seeing nothing / a still blob never does
+        if self.fsm.state in (VERIFY, BRAKE, HOLD) and self.mwatch.check(t):
+            out.logs.append(('warn', f'miss watch: {self.mwatch.reason}'))
+            if self.fsm.state == VERIFY:
+                verify_result = ('missed', self.mwatch.reason)
+                if self.bcheck is not None:
+                    self.bcheck.done = True
+            else:
+                slipped = True
+            self.mwatch.reset()
 
         state = self.fsm.state
         inp = FsmV5Inputs(locked=est.locked, age_wrist=est.age_wrist, age_any=est.age_any,
@@ -480,6 +519,7 @@ class CatcherCore:
                 self._start_brake(t, arm)
                 self.back = (float(t), self.n.copy() if self.n is not None else -arm['R'][:, 2].copy())
                 self.bcheck = BackoffCheck(t + self.cp.back_check_time, self.cp.look_time, self.cp.miss_dist)
+                self.mwatch.reset()
 
         state = self.fsm.state
         if state == STOP or arm is None:
@@ -649,6 +689,58 @@ class CatcherCore:
         if self.fsm.state == APPROACH and self.close_note:
             s += f' | close: {self.close_note}'
         return s
+
+
+class MissWatch:
+    """Continuous miss watch (Majed, Dec 9): from the close (VERIFY, during and after the back-off) through
+    BRAKE and HOLD, until d (dock) or r. A rocket in the jaws moves WITH them (and is normally too close for the
+    camera); a missed one hangs on its line and moves relative to them.
+
+    Grasp points in the jaw frame (arm pose at each detection's stamp), kept if farther than `far` from the
+    jaw centre and closer than max_dist (background). Over the last `window` s, with >= min_points of them:
+    moved = |median of the newest third - median of the oldest third|. missed <=> moved >= travel on `confirm`
+    new detections in a row. Sim (still blob, 1.2-3 cm noise, 20-30 Hz): ~1 false alarm per 300 s at 3 cm,
+    none at <= 2 cm; an 8 cm swing or the 15 cm back-off from a still missed rocket always fires."""
+
+    def __init__(self, window=1.0, min_points=5, far=0.08, travel=0.08, max_dist=0.8, confirm=3):
+        self.window, self.min_points, self.far, self.travel, self.max_dist, self.confirm = (
+            float(window), int(min_points), float(far), float(travel), float(max_dist), int(confirm))
+        self.reset()
+
+    def reset(self):
+        self.pts = deque()
+        self.reason = ''
+        self.hits = 0
+        self._new = False
+
+    def add(self, t, g_jaw):
+        g = np.asarray(g_jaw, dtype=float)
+        if self.far < float(np.linalg.norm(g)) < self.max_dist:
+            self.pts.append((float(t), g.copy()))
+            self._new = True
+
+    def check(self, t):
+        while self.pts and self.pts[0][0] < t - self.window:
+            self.pts.popleft()
+        n = len(self.pts)
+        if n < self.min_points:
+            self.hits = 0
+            return False
+        if not self._new:
+            return False
+        self._new = False
+        pts = sorted(self.pts, key=lambda x: x[0])
+        k = max(1, n // 3)
+        a = np.median([g for _, g in pts[:k]], axis=0)
+        b = np.median([g for _, g in pts[-k:]], axis=0)
+        moved = float(np.linalg.norm(b - a))
+        self.hits = self.hits + 1 if moved >= self.travel else 0
+        if self.hits < self.confirm:
+            return False
+        self.reason = (f'rocket seen {100 * float(np.linalg.norm(b)):.0f} cm from the jaws and moving '
+                       f'({100 * moved:.0f} cm in {pts[-1][0] - pts[0][0]:.2f} s, {n} points): not caught, '
+                       'opening and trying again')
+        return True
 
 
 class BackoffCheck:

@@ -24,6 +24,8 @@ States
            (after max_retries misses in a row SEARCH waits for the operator's 'go')
   STOP     operator stop (key / topic): main.py leaves its loop
 """
+import os
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import List, Optional
@@ -121,6 +123,52 @@ class GripperModel:
             self.state, self._t_motion = 'open', None
             return True
         return False
+
+
+# ----------------------------------------------------------------------------- jaw record (--pose)
+# /toggle_gripper has no state feedback: main writes the last jaw state it sent here, so `main --pose` can open
+# the jaws without a blind toggle
+GRIPPER_STATE_FILE = os.path.expanduser('~/.rocket_gripper_state')
+
+
+def jaw_word(text):
+    """'open' / 'closed' from a gripper message such as 'Gripper opened', else None."""
+    t = (text or '').lower()
+    has_open, has_close = 'open' in t, 'clos' in t
+    if has_open == has_close:
+        return None
+    return 'open' if has_open else 'closed'
+
+
+def read_jaw_record(path=GRIPPER_STATE_FILE):
+    """(state, written-at unix time) from the record file, or (None, None)."""
+    try:
+        with open(path) as fh:
+            parts = fh.read().split()
+        state = parts[0] if parts and parts[0] in ('open', 'closed') else None
+        return state, (float(parts[1]) if state and len(parts) > 1 else None)
+    except (OSError, ValueError):
+        return None, None
+
+
+def write_jaw_record(state, path=GRIPPER_STATE_FILE):
+    if state not in ('open', 'closed'):
+        return
+    try:
+        with open(path, 'w') as fh:
+            fh.write(f'{state} {time.time():.0f}\n')
+    except OSError:
+        pass
+
+
+def find_open_service(services):
+    """An explicit open-only gripper service (std_srvs/Trigger, name with 'grip' and 'open', not a toggle)
+    from node.get_service_names_and_types(), or None."""
+    for name, types in services:
+        n = name.lower()
+        if 'grip' in n and 'open' in n and 'toggle' not in n and 'std_srvs/srv/Trigger' in types:
+            return name
+    return None
 
 
 # ----------------------------------------------------------------------------- jaw region (3D)
