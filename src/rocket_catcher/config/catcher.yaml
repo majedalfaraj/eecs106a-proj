@@ -45,7 +45,7 @@ follow_time: 0.25         # s the jaws keep following after contact before check
 jaw_open_width: 0.085     # m, MEASURE: open gap between the pads
 finger_width: 0.022       # m, MEASURE: pad size along the rocket
 min_overlap: 0.010        # m of pad that must be on the rocket (the pads may hang below the bottom end)
-depth_in: 0.030           # m the rocket may sit past the pad centre toward the palm. MEASURE
+depth_in: 0.060           # m the rocket may sit past the pad centre toward the palm (pushing it is fine)
 depth_out: 0.019          # m it may sit short of the pad centre (half the pad length). MEASURE
 calib_error: 0.010        # m, camera + TCP calibration error bound. MEASURE (touch test, lab step)
 tilt_max: 20.0            # deg, rocket tilt vs the jaws

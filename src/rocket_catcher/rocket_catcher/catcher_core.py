@@ -93,6 +93,8 @@ class CoreParams:
     max_start_turn_deg: float = 60.0   # deg, larger turns to the grasp orientation are refused
     hover_deadband: float = 0.01       # m, TRACK: position error below this is not chased (detection noise)
     hover_ff_deadband: float = 0.05    # m/s, TRACK: estimated rocket speed below this is not fed forward
+    push_through: float = 0.025      # m, the move-in ends this far PAST the grasp point (lab Dec 8: it stopped
+                                       # ~1 inch short and closed on air; pushing the rocket an inch is fine)
     amp_margin: float = 0.02           # m, added to the measured swing amplitude for the move-in budget
     amp_window: float = 2.0            # s (> one swing period, 1.8 s at 0.84 m), window of that measurement
 
@@ -325,7 +327,7 @@ class CatcherCore:
         ok_s, s_txt = self._scaling_ok(t)
         if not ok_s:
             why.append(f'robot speed scaling {s_txt} (slider / safety): not starting a catch')
-        T, note = approach_time(self.cp.standoff, self.ctrl.v_max, self.ctrl.a_max, self.omega,
+        T, note = approach_time(self.cp.standoff + self.cp.push_through, self.ctrl.v_max, self.ctrl.a_max, self.omega,
                                 self._swing_amplitude(t, est), self.cp.t_min, self.cp.t_max)
         if T is None:
             why.append(note)
@@ -465,7 +467,7 @@ class CatcherCore:
                 out.logs.append(('info', f'tripod: largest estimate jump on that approach {100 * self.max_tripod_jump:.1f} cm'))
         elif dst == APPROACH:
             self.max_tripod_jump = 0.0
-            self.dprof = StandoffProfile(t, self.d, 0.0, self.T_go)
+            self.dprof = StandoffProfile(t, self.d, -self.cp.push_through, self.T_go)
             if self.cp.tripod_mode != 'off':
                 out.logs.append(('info', f'tripod {self.cp.tripod_mode}: {self.tracker.offset_note()}'))
         elif dst in STOPPING:
