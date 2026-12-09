@@ -2,7 +2,9 @@
 
 Run this on the lab workstation with the robot arm stationary and the catcher stopped. The calibration script reads the two color streams and wrist TF, then saves the table camera pose in `base_link`.
 
-**Use three terminals** if you are starting from scratch. Terminal 1 runs the UR driver, Terminal 2 runs the cameras and wrist TF, and Terminal 3 runs the calibration. If the driver, both color streams, and wrist TF are already running, you only need Terminal 3. Use the actual path to your `eecs106a-proj` clone in the commands below.
+**Use three terminals for calibration, or four with RViz.** Terminal 1 runs the UR driver. Terminal 2 runs both cameras and wrist TF. Terminal 3 runs calibration, then stays open as the TF publisher. Terminal 4 runs RViz. Reuse any of these already running. If you already have a calibration YAML and the table camera has stayed in place, go straight to [Step 6](#6-publish-the-calibration-and-view-camera-2-in-rviz).
+
+Use the actual path to your `eecs106a-proj` clone in the commands below.
 
 ## 1. Prepare the board
 
@@ -27,15 +29,25 @@ ros2 run ur7e_utils enable_comms
 
 ## 3. Terminal 2 · Build the project and start both cameras
 
-On a fresh clone, build once to create `install/`. If your station uses a separate lab workspace for ROS packages, source it after ROS Humble and before building.
+From the lab workstation, list the cameras before starting bringup. Match the serial numbers in the output to the stickers on the wrist and table cameras.
+
+```bash
+rs-enumerate-devices -s
+```
+
+Pull the project updates. On a fresh clone, build once to create `install/`. If your station uses a separate lab workspace for ROS packages, source it after ROS Humble and before building.
 
 ```bash
 cd ~/eecs106a-proj
+git switch main
+git pull --ff-only origin main
 source /opt/ros/humble/setup.bash
-colcon build --symlink-install
+if [ ! -f install/setup.bash ]; then
+  colcon build --symlink-install
+fi
 ```
 
-After a successful build, enter the serial number from each camera's sticker when prompted. Keep this terminal running.
+Enter the serial number for each camera when prompted. The `tripod:=true` option starts the table camera. If wrist-only bringup is already running, stop that launch with **Ctrl-C** first. Keep the new launch running.
 
 ```bash
 source install/setup.bash
@@ -69,6 +81,8 @@ Hold the board still with all four corners of each tag visible to its camera. Th
 /usr/bin/python3 tools/calibrate_table_camera.py --output ~/table_camera_calibration.yaml
 ```
 
+At the prompts, give the outer black square size in meters (one shared size or ID 6 then ID 7), then the ID 7 center in ID 6 coordinates as `X Y Z`, then the rotation as `QX QY QZ QW`. With centers aligned back-to-back, enter `0 0 -t` for the center, replacing `-t` with the negative measured thickness in meters. For example, 2 mm between the printed faces is `0 0 -0.002`. If both printed top edges point toward the same physical edge of the board, enter `0 1 0 0` for the rotation.
+
 For a command with all measurements specified, use the following form. The example uses an 8-inch ID 6 and 150 mm ID 7 with centered tags, aligned top edges, and an 8 mm face separation. Replace these values with your measurements.
 
 ```bash
@@ -100,13 +114,58 @@ cat ~/table_camera_calibration.yaml
 
 Check that `parent_frame` is `base_link` and `child_frame` is the table color optical frame reported by its image header. The file includes translation in meters, quaternion in XYZW order, and the 4×4 transform. The spread fields report RMS and maximum variation about the mean pose in meters and degrees. Repeat with the board steady if the spread is large, and calibrate again if the table camera moves.
 
-### Show the calibrated table camera in RViz
-
-After a successful two-camera run, copy the line printed under **RViz command for the calibrated table camera** into a sourced terminal and leave it running. It publishes the calibrated pose as `table_camera_calibrated_preview` under `base_link`. The separate name lets it coexist with the RealSense frames.
-
-In RViz, set **Fixed Frame** to `base_link`, then check **TF → Frames → table_camera_calibrated_preview**. The axes show the measured table camera's optical pose. This is a static frame. If you move the table camera, stop the publisher, recalibrate, and run the new command.
-
 If the script times out, use its diagnostic to check tag visibility, each camera's image and `CameraInfo`, and wrist TF. If both tags are visible but no image pairs match, check whether the camera timestamps share a time base. If bringup reports no RealSense devices, check the cameras with `rs-enumerate-devices -s` before retrying. If a launch reports a NumPy/SciPy incompatibility, use the lab's system Python with `PYTHONNOUSERSITE=1` set in both the bringup and calibration terminals. A failed calibration leaves any previous YAML in place, so wait for the success message before using it.
+
+## 6. Publish the calibration and view camera 2 in RViz
+
+### Terminal 3 · Publish the TF frame
+
+After a successful two-camera run, copy the entire line under **RViz command for the calibrated table camera** and run it in Terminal 3. It starts a static TF publisher and shows `Spinning until stopped`. Leave this terminal running while viewing the frame.
+
+If you already have `~/table_camera_calibration.yaml`, use the saved pose directly. From the project root in Terminal 3, run:
+
+```bash
+source install/setup.bash
+PYTHONNOUSERSITE=1 /usr/bin/python3 - <<'PY'
+import os
+from pathlib import Path
+import yaml
+
+pose = yaml.safe_load((Path.home() / "table_camera_calibration.yaml").read_text())
+command = ["ros2", "run", "tf2_ros", "static_transform_publisher",
+           "--frame-id", pose["parent_frame"],
+           "--child-frame-id", "table_camera_calibrated_preview"]
+values = pose["translation_xyz_m"] + pose["rotation_xyzw"]
+for flag, value in zip(("x", "y", "z", "qx", "qy", "qz", "qw"), values):
+    command.extend([f"--{flag}", str(value)])
+os.execvp(command[0], command)
+PY
+```
+
+Both commands publish the pose as `table_camera_calibrated_preview` under `base_link`. The separate preview name lets it coexist with the RealSense frames. If the table camera moves, stop the publisher with **Ctrl-C**, run calibration again, and publish the new result.
+
+### Terminal 4 · Open RViz and enable the frame
+
+Use your existing RViz window or run the following from the project root.
+
+```bash
+source install/setup.bash
+rviz2 -d src/rocket_catcher/config/catcher.rviz
+```
+
+1. In the **Displays** panel, set **Global Options → Fixed Frame** to `base_link`.
+2. Expand **TF (base_link, grasp_tcp)**. If the TF display is missing, click **Add → TF**.
+3. Expand **Frames** and check **`table_camera_calibrated_preview`**. Enable **Show Axes** and, if you want the label, **Show Names**.
+
+The XYZ axes mark the calibrated position and orientation of camera 2. To see its live color feed too, click **Add → Image** and select `/tripod/tripod/color/image_raw`.
+
+If the preview frame is missing, run this in another sourced terminal:
+
+```bash
+ros2 run tf2_ros tf2_echo base_link table_camera_calibrated_preview
+```
+
+If it prints a transform, check the RViz fixed frame and TF display settings. If the frame is unavailable, check that the publisher in Terminal 3 is still running.
 
 ## Optional test · One-sided ID 6 tag
 
