@@ -28,6 +28,21 @@ SAMPLE_TABLE_FRAME = "synthetic_table_color_optical_frame"
 CALIBRATED_TABLE_PREVIEW_FRAME = "table_camera_calibrated_preview"
 
 
+# Defaults for our board: DICT_5X5_250, 150 mm black squares, ID 6 faces the wrist camera and
+# ID 7 the table camera, glued back-to-back, centred, printed tops on the same board edge,
+# about 8 mm between the printed faces. Press Enter at a prompt to use them.
+DEFAULT_MARKER_SIZE_M = 0.150
+DEFAULT_TAG6_FROM_TAG7_XYZ_M = (0.0, 0.0, -0.008)
+DEFAULT_TAG6_FROM_TAG7_XYZW = (0.0, 1.0, 0.0, 0.0)
+
+
+def ask(question, default):
+    """Prompt for numbers; an empty answer returns the default."""
+    shown = " ".join(f"{v:g}" for v in default)
+    answer = input(f"{question} [{shown}]: ").strip()
+    return list(map(float, answer.split())) if answer else list(default)
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -39,9 +54,9 @@ def arguments():
                         help="Measured outer black side length in m. Give one shared size "
                         "or two sizes in ID 6, ID 7 order. Default: 0.150.")
     parser.add_argument("--tag6-from-tag7-xyz-m", type=float, nargs=3, metavar=("X", "Y", "Z"),
-                        help="Position of the ID 7 center in the ID 6 frame, in meters.")
+                        help="Position of the ID 7 center in the ID 6 frame, in meters. Default: 0 0 -0.008.")
     parser.add_argument("--tag6-from-tag7-xyzw", type=float, nargs=4,
-                        metavar=("QX", "QY", "QZ", "QW"), help="Rotation from ID 7 into ID 6.")
+                        metavar=("QX", "QY", "QZ", "QW"), help="Rotation from ID 7 into ID 6. Default: 0 1 0 0.")
     for camera, prefix in (("wrist", WRIST_COLOR), ("table", TABLE_COLOR)):
         parser.add_argument(f"--{camera}-image-topic", default=f"{prefix}/image_raw")
         parser.add_argument(f"--{camera}-info-topic", default=f"{prefix}/camera_info")
@@ -53,23 +68,28 @@ def arguments():
     args = parser.parse_args()
     if args.wrist_only_test:
         if args.tag6_from_tag7_xyz_m is None:
-            args.tag6_from_tag7_xyz_m = [0, 0, -0.008]
+            args.tag6_from_tag7_xyz_m = list(DEFAULT_TAG6_FROM_TAG7_XYZ_M)
         if args.tag6_from_tag7_xyzw is None:
-            args.tag6_from_tag7_xyzw = [0, 1, 0, 0]
+            args.tag6_from_tag7_xyzw = list(DEFAULT_TAG6_FROM_TAG7_XYZW)
     try:
         missing_geometry = (args.tag6_from_tag7_xyz_m is None or args.tag6_from_tag7_xyzw is None)
         if missing_geometry and sys.stdin.isatty():
+            # Press Enter at any prompt to use the default in brackets (our board).
             if args.marker_size_m is None:
-                sizes = input("Measured tag size(s) in meters, IDs 6 then 7 [0.150]: ")
-                args.marker_size_m = list(map(float, sizes.split())) or [0.150]
+                args.marker_size_m = ask("Measured tag size(s) in meters, IDs 6 then 7",
+                                         [DEFAULT_MARKER_SIZE_M])
             if args.tag6_from_tag7_xyz_m is None:
-                args.tag6_from_tag7_xyz_m = list(map(float, input(
-                    "ID 7 center in the ID 6 frame, X Y Z (meters): ").split()))
+                args.tag6_from_tag7_xyz_m = ask("ID 7 center in the ID 6 frame, X Y Z (meters)",
+                                                DEFAULT_TAG6_FROM_TAG7_XYZ_M)
             if args.tag6_from_tag7_xyzw is None:
-                args.tag6_from_tag7_xyzw = list(map(float, input(
-                    "ID 7 axes mapped into ID 6, QX QY QZ QW: ").split()))
+                args.tag6_from_tag7_xyzw = ask("ID 7 axes mapped into ID 6, QX QY QZ QW",
+                                               DEFAULT_TAG6_FROM_TAG7_XYZW)
     except (EOFError, ValueError) as exc:
         parser.error(f"unable to read board measurements: {exc}")
+    if args.tag6_from_tag7_xyz_m is None:                 # not a terminal: use the defaults too
+        args.tag6_from_tag7_xyz_m = list(DEFAULT_TAG6_FROM_TAG7_XYZ_M)
+    if args.tag6_from_tag7_xyzw is None:
+        args.tag6_from_tag7_xyzw = list(DEFAULT_TAG6_FROM_TAG7_XYZW)
 
     if args.tag6_from_tag7_xyz_m is None or args.tag6_from_tag7_xyzw is None:
         parser.error("supply the measured --tag6-from-tag7-xyz-m and --tag6-from-tag7-xyzw")
@@ -78,7 +98,7 @@ def arguments():
     if (len(args.tag6_from_tag7_xyzw) != 4
             or not math.isclose(math.hypot(*args.tag6_from_tag7_xyzw), 1.0, rel_tol=1e-3)):
         parser.error("face rotation must be a unit quaternion in XYZW order")
-    sizes = args.marker_size_m or [0.150]
+    sizes = args.marker_size_m or [DEFAULT_MARKER_SIZE_M]
     if len(sizes) not in (1, 2) or not all(math.isfinite(size) and size > 0 for size in sizes):
         parser.error("give one or two positive, finite marker sizes in meters")
     args.marker_sizes = (sizes[0], sizes[-1])
