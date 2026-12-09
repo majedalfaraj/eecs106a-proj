@@ -11,9 +11,9 @@ from rocket_catcher.grasp_reference import build_grasp_rotation
 from rocket_catcher.kinematics import exp_so3
 
 
-def run_core(R0, p0=(0.0, 0.40, 0.40), rocket=(0.0, 0.70, 0.40), T=3.0, noise=0.015, seed=0, **kw):
+def run_core(R0, p0=(0.0, 0.40, 0.40), rocket=(0.0, 0.70, 0.40), T=3.0, noise=0.015, seed=0, ctrl=None, **kw):
     rng = np.random.default_rng(seed)
-    core = CatcherCore(CoreParams(t_max=0.0, **kw))      # t_max 0: never goes in (tracking only)
+    core = CatcherCore(CoreParams(t_max=0.0, **kw), controller=ctrl)      # t_max 0: never goes in (tracking only)
     p, R, vel = np.array(p0, dtype=float), np.array(R0, dtype=float), np.zeros(3)
     core.set_search_pose(p, R)
     t, dt, next_cam = 0.0, 0.01, 0.0
@@ -38,17 +38,26 @@ def run_core(R0, p0=(0.0, 0.40, 0.40), rocket=(0.0, 0.70, 0.40), T=3.0, noise=0.
 R_FACING = build_grasp_rotation(UP, np.array([0.0, 1.0, 0.0]))
 
 
-OLD = dict(ref_tau=0.0, blend_min=0.0, blend_speed=1e9, blend_rate=1e9)     # before Dec 8 night
+OLD = dict(ref_tau=0.0, blend_min=0.0, blend_speed=1e9, blend_rate=1e9, hover_deadband=0.0,
+           hover_ff_deadband=0.0)                                             # before Dec 8 night
 
 
 def test_tracking_starts_without_a_step():
     def accel(**kw):
         _, vs, ws, states = run_core(exp_so3(np.array([0, 0, 0.3])) @ R_FACING, **kw)
+        return _accel(vs, ws, states)
+
+    def accel_old():
+        ctrl = CartesianController(w_max=1.0, alpha_max=1e9, out_tau=0.0)
+        _, vs, ws, states = run_core(exp_so3(np.array([0, 0, 0.3])) @ R_FACING, ctrl=ctrl, **OLD)
+        return _accel(vs, ws, states)
+
+    def _accel(vs, ws, states):
         i0 = states.index('TRACK')
         dv = np.linalg.norm(np.diff(vs, axis=0), axis=1) / 0.01
         dw = np.linalg.norm(np.diff(ws, axis=0), axis=1) / 0.01
         return dv[i0 - 1:i0 + 30].max(), np.sqrt((dv[i0:] ** 2).mean()), dw.max()
-    new, old = accel(), accel(**OLD)
+    new, old = accel(), accel_old()
     assert old[0] > 3.9 and new[0] < 2.0       # m/s^2 in the first 0.3 s: was a_max (4) at once
     assert new[1] < 0.5 * old[1]               # rms command change while tracking
     assert new[2] <= 3.0 + 1e-6                # rad/s^2: alpha_max
@@ -70,7 +79,7 @@ def test_a_camera_down_start_is_refused():
 
 
 def test_angular_acceleration_limit():
-    c = CartesianController(alpha_max=3.0, w_max=0.8)
+    c = CartesianController(alpha_max=3.0, w_max=0.8, out_tau=0.0)
     R_ref = exp_so3(np.array([0, 0, 1.0]))
     _, w1, _ = c.step(0.01, np.zeros(3), np.zeros(3), R_ref, np.zeros(3), np.eye(3))
     assert abs(np.linalg.norm(w1) - 0.03) < 1e-9

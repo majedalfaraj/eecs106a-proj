@@ -34,23 +34,29 @@ def clip_norm(v, limit):
 
 
 class CartesianController:
-    def __init__(self, kp=3.3, kr=2.0, ki=0.0, tau_i=1.2, v_max=0.8, a_max=4.0, w_max=0.8, alpha_max=3.0):
+    def __init__(self, kp=3.3, kr=2.0, ki=0.0, tau_i=1.2, v_max=0.8, a_max=4.0, w_max=0.8, alpha_max=3.0, out_tau=0.05):
         self.kp, self.kr, self.ki, self.tau_i = float(kp), float(kr), float(ki), float(tau_i)
         self.v_max, self.a_max, self.w_max = float(v_max), float(a_max), float(w_max)
         self.alpha_max = float(alpha_max)
+        self.out_tau = float(out_tau)
         self.reset()
 
     def reset(self, v_now=None):
         self.v_prev = np.zeros(3) if v_now is None else np.asarray(v_now, dtype=float).copy()
         self.w_prev = np.zeros(3)
+        self.v_out = self.v_prev.copy()
+        self.w_out = np.zeros(3)
         self.integral = np.zeros(3)
         self.saturated = False
 
-    def step(self, dt, p_ref, v_ff, R_ref, p_tcp, R_tcp, v_cap=None, kp_scale=1.0, w_ff=(0.0, 0.0, 0.0)):
+    def step(self, dt, p_ref, v_ff, R_ref, p_tcp, R_tcp, v_cap=None, kp_scale=1.0, w_ff=(0.0, 0.0, 0.0),
+             deadband=0.0, smooth=True):
         """Returns (v, w, e): linear / angular velocity command (base_link) and the position error.
         w_ff: angular velocity of the reference orientation (feedforward, e.g. during a pose blend)."""
         e = np.asarray(p_ref, dtype=float) - np.asarray(p_tcp, dtype=float)
-        v = np.asarray(v_ff, dtype=float) + kp_scale * self.kp * e
+        en = float(np.linalg.norm(e))
+        e_fb = e * max(0.0, 1.0 - deadband / en) if (deadband > 0.0 and en > 0.0) else e
+        v = np.asarray(v_ff, dtype=float) + kp_scale * self.kp * e_fb
         if self.ki > 0.0:
             v = v + self.ki * self.integral
         cap = self.v_max if v_cap is None else min(self.v_max, float(v_cap))
@@ -65,7 +71,13 @@ class CartesianController:
         w_c = clip_norm(np.asarray(w_ff, dtype=float) + self.kr * log_so3(R_err), self.w_max)
         w = self.w_prev + clip_norm(w_c - self.w_prev, self.alpha_max * max(dt, 0.0))
         self.w_prev = w
-        return v_out, w, e
+        # output low-pass (lab Dec 8, 10:45 PM: the joints ground / clicked while hovering: the UR reaches each new
+        # speed command within ~1 ms (speedj, 40 rad/s^2), so per-tick changes of the command are audible)
+        # (off while moving in: the 0.05 s lag would make the close check skip more often)
+        b = 1.0 - np.exp(-max(dt, 0.0) / self.out_tau) if (self.out_tau > 0 and smooth) else 1.0
+        self.v_out = self.v_out + b * (v_out - self.v_out)
+        self.w_out = self.w_out + b * (w - self.w_out)
+        return self.v_out.copy(), self.w_out.copy(), e
 
 
 def spatial_twist_at(v, w, p):

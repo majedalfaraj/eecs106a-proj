@@ -91,6 +91,10 @@ class CoreParams:
     blend_speed: float = 0.25          # m/s, mean tcp speed of a blend
     blend_rate: float = 0.5            # rad/s, mean turn rate of a blend
     max_start_turn_deg: float = 60.0   # deg, larger turns to the grasp orientation are refused
+    hover_deadband: float = 0.01       # m, TRACK: position error below this is not chased (detection noise)
+    hover_ff_deadband: float = 0.05    # m/s, TRACK: estimated rocket speed below this is not fed forward
+    amp_margin: float = 0.02           # m, added to the measured swing amplitude for the move-in budget
+    amp_window: float = 2.0            # s (> one swing period, 1.8 s at 0.84 m), window of that measurement
 
 
 @dataclass
@@ -147,6 +151,7 @@ class CatcherCore:
         self._blend = None          # (t0, p0, R0, T_b)
         self._filt = None           # (p_f, v_f) of the low-passed estimate
         self.turn_note = ''
+        self._amps = []             # (t, swing amplitude) of the estimate
 
     # ------------------------------------------------------------------ inputs
     def set_search_pose(self, p, R):
@@ -203,7 +208,7 @@ class CatcherCore:
         self.n = n / np.linalg.norm(n)
 
     def _start_brake(self, t, arm):
-        v0 = self.ctrl.v_prev.copy()
+        v0 = self.ctrl.v_out.copy()
         p0 = arm['p'].copy() if arm is not None else (self.p_ref.copy() if self.p_ref is not None else np.zeros(3))
         R = arm['R'].copy() if arm is not None else (self.R_ref if self.R_ref is not None else np.eye(3))
         T_b = float(np.linalg.norm(v0)) / self.cp.brake_decel if self.cp.brake_decel > 0 else 0.0
@@ -281,6 +286,20 @@ class CatcherCore:
                 f'{self.cp.max_start_turn_deg:.0f}): not following. Stop (x), free-drive the gripper level, '
                 f'pointing at the rocket with the camera on top, and start main again')
 
+    def _swing_amplitude(self, t, est):
+        """Swing amplitude for the move-in budget: the largest pendulum amplitude
+        A = sqrt(|p_xy - c|^2 + |v_xy|^2 / w^2) of the estimate over the last amp_window s, + amp_margin,
+        at most swing_amplitude (lab Dec 8: with the worst case A = 0.10 m a hanging-still rocket at
+        v_max 0.5 needed a 2.4 s move-in and it never went in)."""
+        if est.valid:
+            c = est.pivot if est.pivot is not None else est.p[:2]
+            a = math.sqrt(float(np.sum((est.p[:2] - c) ** 2)) + float(np.sum(est.v[:2] ** 2)) / self.omega ** 2)
+            self._amps.append((float(t), a))
+        self._amps = [(tm, a) for tm, a in self._amps if t - tm <= self.cp.amp_window]
+        if not self._amps or self._amps[-1][0] - self._amps[0][0] < 0.5 * self.cp.amp_window:
+            return self.cp.swing_amplitude
+        return min(self.cp.swing_amplitude, max(a for _, a in self._amps) + self.cp.amp_margin)
+
     def _scaling_ok(self, t):
         if self.scaling is None or t - self.scaling[0] > 1.0:
             return True, 'unknown'
@@ -307,7 +326,7 @@ class CatcherCore:
         if not ok_s:
             why.append(f'robot speed scaling {s_txt} (slider / safety): not starting a catch')
         T, note = approach_time(self.cp.standoff, self.ctrl.v_max, self.ctrl.a_max, self.omega,
-                                self.cp.swing_amplitude, self.cp.t_min, self.cp.t_max)
+                                self._swing_amplitude(t, est), self.cp.t_min, self.cp.t_max)
         if T is None:
             why.append(note)
         else:
@@ -414,7 +433,14 @@ class CatcherCore:
             return out
         if np.linalg.norm(p_ref - arm['p']) > self.cp.capture_dist:
             v_cap = min(v_cap or 1e9, self.cp.capture_speed)
-        v, w, _ = self.ctrl.step(dt, p_ref, v_ff, R_ref, arm['p'], arm['R'], v_cap=v_cap, w_ff=w_ff)
+        deadband = 0.0
+        if state == TRACK and self._blend is None:
+            deadband = self.cp.hover_deadband
+            sp = float(np.linalg.norm(v_ff))
+            if sp > 0.0:
+                v_ff = v_ff * max(0.0, 1.0 - self.cp.hover_ff_deadband / sp)
+        v, w, _ = self.ctrl.step(dt, p_ref, v_ff, R_ref, arm['p'], arm['R'], v_cap=v_cap, w_ff=w_ff,
+                                 deadband=deadband, smooth=state not in (APPROACH, CLOSE))
         self.p_ref, self.R_ref = p_ref, R_ref
         out.active, out.v, out.w, out.p_ref, out.R_ref = True, v, w, p_ref, R_ref
         self._v_ff = v_ff
