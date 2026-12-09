@@ -6,11 +6,12 @@ import math
 import numpy as np
 import pytest
 
-from rocket_catcher.catch_plan import CloseParams, gripper_axes
+from rocket_catcher.catch_plan import UP, CloseParams, gripper_axes
 from rocket_catcher.catcher_core import CatcherCore, CoreParams
 from rocket_catcher.controller_v5 import CartesianController
 from rocket_catcher.fsm import GripperModel
 from rocket_catcher.fsm_v5 import FsmV5Params
+from rocket_catcher.grasp_reference import build_grasp_rotation
 from rocket_catcher.kf_tracker import TrackerParams
 
 L = 0.165
@@ -30,7 +31,7 @@ def episode(seed, A=0.08, line_true=0.84, tripod=False, T_end=8.0, arm_lag=0.03)
     core = CatcherCore(CoreParams(tripod_mode='steer' if tripod else 'off', swing_amplitude=A),
                        TrackerParams(swing_amplitude=A), closep, FsmV5Params(contact_time=closep.contact_time),
                        CartesianController(kp=closep.kp), GripperModel('open', 0.5, 0.5))
-    p, vel, R = np.array([0.0, 0.35, 0.40]), np.zeros(3), np.eye(3)
+    p, vel, R = np.array([0.0, 0.35, 0.40]), np.zeros(3), build_grasp_rotation(UP, np.array([0.0, 1.0, 0.0]))
     core.set_search_pose(p, R)
     dt, t = 0.01, 0.0
     cams, cmds = [], []

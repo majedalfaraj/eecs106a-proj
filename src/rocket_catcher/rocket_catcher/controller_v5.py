@@ -2,7 +2,7 @@
 
 Control law (target-velocity feedforward + proportional feedback, lab 7 structure without D):
         v = v_ff + Kp e + Ki integral(e),        e = p_ref - p_tcp
-        w = Kr log(R_ref R_tcp^T)                (spatial rotation error, axis-angle)
+        w = w_ff + Kr log(R_ref R_tcp^T)         (spatial rotation error, axis-angle)
   * Kp = 1 / (2 theta) = 3.3 1/s for the measured command delay theta ~ 0.15 s (SIMC rule, Skogestad 2003,
     J. Process Control 13: Kc = tau / (K (tau_c + theta)) with tau_c = theta for an integrating process).
     A starting value: raise it only while the recorded error keeps shrinking without oscillation.
@@ -12,7 +12,8 @@ Control law (target-velocity feedforward + proportional feedback, lab 7 structur
     integration while the command is saturated). It removes steady following error, but NOT a camera
     calibration bias (it drives the measured error to zero, not the physical one).
   * Limits: |v| <= v_max, |dv/dt| <= a_max (applied to the command, so a jump in the estimate never jumps
-    the arm), |w| <= w_max.
+    the arm), |w| <= w_max, |dw/dt| <= alpha_max (lab Dec 8: without the last one the wrist command stepped
+    from 0 to w_max in one tick when tracking started).
   * No division by the robot's reported speed scaling (it includes the robot's own safety slow-downs);
     the go check refuses to start a catch while the scaling is low instead.
 Joint speeds: damped least squares (Nakamura & Hanafusa 1986; Chiaverini 1997, IEEE TRA 13(3)):
@@ -33,18 +34,21 @@ def clip_norm(v, limit):
 
 
 class CartesianController:
-    def __init__(self, kp=3.3, kr=2.0, ki=0.0, tau_i=1.2, v_max=0.8, a_max=4.0, w_max=1.0):
+    def __init__(self, kp=3.3, kr=2.0, ki=0.0, tau_i=1.2, v_max=0.8, a_max=4.0, w_max=0.8, alpha_max=3.0):
         self.kp, self.kr, self.ki, self.tau_i = float(kp), float(kr), float(ki), float(tau_i)
         self.v_max, self.a_max, self.w_max = float(v_max), float(a_max), float(w_max)
+        self.alpha_max = float(alpha_max)
         self.reset()
 
     def reset(self, v_now=None):
         self.v_prev = np.zeros(3) if v_now is None else np.asarray(v_now, dtype=float).copy()
+        self.w_prev = np.zeros(3)
         self.integral = np.zeros(3)
         self.saturated = False
 
-    def step(self, dt, p_ref, v_ff, R_ref, p_tcp, R_tcp, v_cap=None, kp_scale=1.0):
-        """Returns (v, w, e): linear / angular velocity command (base_link) and the position error."""
+    def step(self, dt, p_ref, v_ff, R_ref, p_tcp, R_tcp, v_cap=None, kp_scale=1.0, w_ff=(0.0, 0.0, 0.0)):
+        """Returns (v, w, e): linear / angular velocity command (base_link) and the position error.
+        w_ff: angular velocity of the reference orientation (feedforward, e.g. during a pose blend)."""
         e = np.asarray(p_ref, dtype=float) - np.asarray(p_tcp, dtype=float)
         v = np.asarray(v_ff, dtype=float) + kp_scale * self.kp * e
         if self.ki > 0.0:
@@ -58,7 +62,9 @@ class CartesianController:
             self.integral = self.integral + e * dt
         self.v_prev = v_out
         R_err = np.asarray(R_ref, dtype=float) @ np.asarray(R_tcp, dtype=float).T
-        w = clip_norm(self.kr * log_so3(R_err), self.w_max)
+        w_c = clip_norm(np.asarray(w_ff, dtype=float) + self.kr * log_so3(R_err), self.w_max)
+        w = self.w_prev + clip_norm(w_c - self.w_prev, self.alpha_max * max(dt, 0.0))
+        self.w_prev = w
         return v_out, w, e
 
 
@@ -80,3 +86,36 @@ def cap_joint_speeds(qdot, max_speed):
     if m > max_speed > 0:
         return qdot * (max_speed / m)
     return qdot
+
+
+JOINT_NAMES = ('shoulder_pan', 'shoulder_lift', 'elbow', 'wrist_1', 'wrist_2', 'wrist_3')
+# rad, UR7e (= UR5e arm): +-360 deg on every joint, elbow +-180 deg (ur_description joint_limits.yaml: the
+# elbow cannot turn further without hitting the arm). The lab's safety configuration may be tighter.
+JOINT_LIMITS = (2 * np.pi, 2 * np.pi, np.pi, 2 * np.pi, 2 * np.pi, 2 * np.pi)
+
+
+def joint_guard(q, qdot, s_min, margin=np.radians(10.0), horizon=0.2, s_stop=0.02, limits=JOINT_LIMITS):
+    """'' if the command is safe to send, else why not (the caller stops the arm).
+
+    Stops (a) when a joint would come within `margin` of its limit within `horizon` s while moving towards it,
+    and (b) near a singularity (smallest singular value of the Jacobian below s_stop; DLS damping starts at
+    eps = 0.04), where small tcp motions need large joint motions (Dec 8: from a camera-down start the wrist
+    flipped and the arm stopped at a joint limit)."""
+    q, qdot = np.asarray(q, dtype=float), np.asarray(qdot, dtype=float)
+    for i, (qi, wi, lim) in enumerate(zip(q, qdot, limits)):
+        q_next = qi + wi * horizon
+        if abs(q_next) > lim - margin and abs(q_next) > abs(qi):
+            return (f'{JOINT_NAMES[i]} joint at {np.degrees(qi):.0f} deg, moving towards its limit '
+                    f'(+-{np.degrees(lim):.0f} deg)')
+    if s_min < s_stop:
+        return (f'near a singularity (smallest Jacobian singular value {s_min:.3f}): joints '
+                + ' '.join(f'{np.degrees(x):.0f}' for x in q) + ' deg')
+    return ''
+
+
+def joint_text(q, s_min, limits=JOINT_LIMITS):
+    """Status text: the joint closest to its limit and the singularity measure."""
+    q = np.asarray(q, dtype=float)
+    room = [lim - abs(x) for x, lim in zip(q, limits)]
+    i = int(np.argmin(room))
+    return f'closest joint {JOINT_NAMES[i]} {np.degrees(q[i]):.0f} deg ({np.degrees(room[i]):.0f} to limit), s_min {s_min:.2f}'

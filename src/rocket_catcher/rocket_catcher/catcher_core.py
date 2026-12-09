@@ -18,6 +18,20 @@ Per tick:
        BRAKE / HOLD / INSPECT / RELEASE: constant deceleration from the last command to zero, then hold.
        SEARCH: back to the start pose at search_speed.
   5. controller_v5 (v = v_ff + Kp e, rate and speed limits) -> linear and angular velocity.
+
+Smooth starts (lab Dec 8: "super jerky, hit a joint limit almost instantly"):
+  * pose blend: on entering SEARCH, or a following state from a non-following one, the reference goes from
+    the arm's pose (p0, R0) to the moving target (p_T, R_T) with s = min_jerk(t / T_b):
+        p = p0 + s (p_T - p0),  v = sdot (p_T - p0) + s v_T,  R = R0 exp(s phi),  w = sdot R0 phi,
+        phi = log(R0^T R_T),  T_b = max(blend_min, 1.875 |p_T - p0| / blend_speed, 1.875 |phi| / blend_rate)
+    (1.875 = peak / mean speed of the min-jerk profile), so the arm never starts with a step in pose or speed.
+  * reference low-pass (as main_v4's target_tau): p_f <- p_f + alpha (p - p_f), v_f likewise,
+    alpha = 1 - exp(-dt / ref_tau); the reference is p_f + ref_tau v_f (no lag on a steady motion), v_f.
+    The Kalman estimate moves by ~1 cm at each detection (sim, 1.5 cm noise); Kp turns that into steps.
+    tau = ref_tau d / d0: full at hover, none at the grasp (the close check predicts from the reference).
+  * a start that needs the gripper turned by more than max_start_turn is refused (the arm holds and the log
+    says why): from a camera-down start the turn to the level grasp swung wrist 1 by ~180 deg in the
+    joint-level sim (a wrist flip; the real arm stopped at a joint limit).
 """
 import math
 from dataclasses import dataclass, field
@@ -31,6 +45,7 @@ from .fsm import GripperModel, SlipWatch
 from .fsm_v5 import (APPROACH, BRAKE, CLOSE, HOLD, INSPECT, RELEASE, SEARCH, STATES, STOP, TRACK, VERIFY,
                      CatcherFsmV5, FsmV5Inputs, FsmV5Params, VerifyV5, top_jaw_region)
 from .grasp_reference import build_grasp_rotation, clamp_to_workspace, in_workspace
+from .kinematics import exp_so3, log_so3, min_jerk, min_jerk_rate, rotation_error_angle
 from .kf_tracker import GraspTracker, TrackerParams
 
 FOLLOW = (TRACK, APPROACH, CLOSE, VERIFY)
@@ -71,6 +86,11 @@ class CoreParams:
     workspace_max: tuple = (0.60, 0.85, 0.80)
     workspace_min_radius: float = 0.25
     tripod_mode: str = 'steer'         # off | passive (only logged) | steer (x, y fused in APPROACH / CLOSE)
+    ref_tau: float = 0.08              # s, low-pass of the estimate the arm follows (main_v4 target_tau)
+    blend_min: float = 0.8             # s, shortest pose blend (main_v4 blend_time)
+    blend_speed: float = 0.25          # m/s, mean tcp speed of a blend
+    blend_rate: float = 0.5            # rad/s, mean turn rate of a blend
+    max_start_turn_deg: float = 60.0   # deg, larger turns to the grasp orientation are refused
 
 
 @dataclass
@@ -124,6 +144,9 @@ class CatcherCore:
         self.trip_diff = np.full(2, np.nan)
         self.d = self.cp.standoff
         self._lost_anchor = None
+        self._blend = None          # (t0, p0, R0, T_b)
+        self._filt = None           # (p_f, v_f) of the low-passed estimate
+        self.turn_note = ''
 
     # ------------------------------------------------------------------ inputs
     def set_search_pose(self, p, R):
@@ -198,6 +221,66 @@ class CatcherCore:
             return self.cp.standoff
         return float(np.clip((est.p - arm['p']) @ self.n, 0.0, self.cp.standoff + 0.1))
 
+    def _start_blend(self, t, arm):
+        if arm is not None:
+            self._blend = (float(t), arm['p'].copy(), arm['R'].copy(), None)
+        elif self.p_ref is not None and self.R_ref is not None:
+            self._blend = (float(t), self.p_ref.copy(), self.R_ref.copy(), None)
+        else:
+            self._blend = None
+
+    def _apply_blend(self, t, p_T, v_T, R_T):
+        """(p, v, R, w_ff) on the way from the blend start to the moving target (see the module docstring)."""
+        if self._blend is None:
+            return p_T, v_T, R_T, np.zeros(3)
+        t0, p0, R0, T_b = self._blend
+        phi = log_so3(R0.T @ R_T)
+        if T_b is None:          # duration fixed from the first target
+            T_b = max(self.cp.blend_min, 1.875 * float(np.linalg.norm(p_T - p0)) / self.cp.blend_speed,
+                      1.875 * float(np.linalg.norm(phi)) / self.cp.blend_rate)
+            self._blend = (t0, p0, R0, T_b)
+        tau = t - t0
+        if tau >= T_b:
+            self._blend = None
+            return p_T, v_T, R_T, np.zeros(3)
+        s, sdot = min_jerk(tau / T_b), min_jerk_rate(tau / T_b, T_b)
+        p = p0 + s * (p_T - p0)
+        v = sdot * (p_T - p0) + s * np.asarray(v_T, dtype=float)
+        R = R0 @ exp_so3(s * phi)
+        return p, v, R, sdot * (R0 @ phi)
+
+    def _smooth(self, p, v, dt, scale=1.0):
+        """Low-pass with tau = ref_tau * scale (scale = d / d0: full at hover, fading to 0 at the grasp, so the
+        end of the move-in follows the estimate the close check uses)."""
+        p, v = np.asarray(p, dtype=float), np.asarray(v, dtype=float)
+        tau = self.cp.ref_tau * scale
+        if tau <= 1e-4:
+            self._filt = (p.copy(), v.copy())
+            return p, v
+        if (self.cp.ref_tau <= 0.0 or self._filt is None or dt <= 0.0
+                or np.linalg.norm(p - self._filt[0]) > 0.15):          # (re)start, or the tracker restarted
+            self._filt = (p.copy(), v.copy())
+            return p, v
+        alpha = 1.0 - math.exp(-dt / tau)
+        p_f = self._filt[0] + alpha * (p - self._filt[0])
+        v_f = self._filt[1] + alpha * (v - self._filt[1])
+        self._filt = (p_f, v_f)
+        return p_f + tau * v_f, v_f.copy()
+
+    def _turn_check(self, est, arm):
+        """'' if the turn from the arm's orientation to the grasp orientation is small enough, else why not."""
+        if arm is None or est is None or not est.valid:
+            return ''
+        h = np.array([est.p[0], est.p[1], 0.0])
+        if np.linalg.norm(h) < 0.05:
+            return ''
+        ang = math.degrees(rotation_error_angle(self._rotation(h / np.linalg.norm(h)), arm['R']))
+        if ang <= self.cp.max_start_turn_deg:
+            return ''
+        return (f'the gripper would have to turn {ang:.0f} deg to face the rocket (max '
+                f'{self.cp.max_start_turn_deg:.0f}): not following. Stop (x), free-drive the gripper level, '
+                f'pointing at the rocket with the camera on top, and start main again')
+
     def _scaling_ok(self, t):
         if self.scaling is None or t - self.scaling[0] > 1.0:
             return True, 'unknown'
@@ -218,6 +301,8 @@ class CatcherCore:
             why.append('settling at hover')
         if not self.gripper.is_open() or self.gripper.toggles_in_flight:
             why.append(f'jaws {self.gripper.state}')
+        if self.turn_note:
+            why.append('start turn too large (see the log)')
         ok_s, s_txt = self._scaling_ok(t)
         if not ok_s:
             why.append(f'robot speed scaling {s_txt} (slider / safety): not starting a catch')
@@ -320,13 +405,16 @@ class CatcherCore:
             out.debug = self._debug(t, est, arm, out)
             return out
         p_ref, v_ff, R_ref, v_cap = self._reference(t, dt, state, arm)
+        w_ff = np.zeros(3)
+        if p_ref is not None and state in (SEARCH,) + FOLLOW:
+            p_ref, v_ff, R_ref, w_ff = self._apply_blend(t, p_ref, v_ff, R_ref)
         if p_ref is None:
             self.ctrl.reset()
             out.debug = self._debug(t, est, arm, out)
             return out
         if np.linalg.norm(p_ref - arm['p']) > self.cp.capture_dist:
             v_cap = min(v_cap or 1e9, self.cp.capture_speed)
-        v, w, _ = self.ctrl.step(dt, p_ref, v_ff, R_ref, arm['p'], arm['R'], v_cap=v_cap)
+        v, w, _ = self.ctrl.step(dt, p_ref, v_ff, R_ref, arm['p'], arm['R'], v_cap=v_cap, w_ff=w_ff)
         self.p_ref, self.R_ref = p_ref, R_ref
         out.active, out.v, out.w, out.p_ref, out.R_ref = True, v, w, p_ref, R_ref
         self._v_ff = v_ff
@@ -334,6 +422,15 @@ class CatcherCore:
         return out
 
     def _enter(self, t, src, dst, est, arm, out):
+        if dst == SEARCH or (dst in FOLLOW and src not in FOLLOW):
+            self._start_blend(t, arm)
+            self._filt = None
+        if dst in FOLLOW and src not in FOLLOW:
+            self.turn_note = self._turn_check(est, arm)
+            if self.turn_note:
+                out.logs.append(('warn', self.turn_note))
+        elif dst not in FOLLOW:
+            self.turn_note = ''
         if dst == TRACK:
             d_now = self.d if src in (APPROACH, CLOSE, VERIFY) else self._current_d(est, arm)
             self.dprof = StandoffProfile(t, d_now, self.cp.standoff, self.cp.back_time if abs(d_now - self.cp.standoff) > 1e-3 else 1e-3)
@@ -381,18 +478,24 @@ class CatcherCore:
         self._lost_anchor = None
         if not est.valid:
             return None, None, None, None
+        if self.turn_note and state == TRACK:
+            if self.search_p is None:
+                return None, None, None, None
+            return self.search_p, np.zeros(3), self.search_R, self.cp.search_speed
+        d_prev = self.dprof.at(t)[0] if self.dprof is not None else self.cp.standoff
+        p_e, v_e = self._smooth(est.p, est.v, dt, float(np.clip(d_prev / max(self.cp.standoff, 1e-6), 0.0, 1.0)))
         if state == TRACK:
-            self._update_n(est.p, dt)
+            self._update_n(p_e, dt)
         if self.n is None:
-            self._update_n(est.p, dt)
+            self._update_n(p_e, dt)
             if self.n is None:
                 return None, None, None, None
         if self.dprof is None:
             self.dprof = StandoffProfile(t, self.cp.standoff, self.cp.standoff, 1e-3)
         d, ddot = self.dprof.at(t)
         self.d = d
-        p = est.p - d * self.n
-        v = est.v - ddot * self.n
+        p = p_e - d * self.n
+        v = v_e - ddot * self.n
         p, v, _ = clamp_to_workspace(p, v, self.wmin, self.wmax, self.cp.workspace_min_radius)
         return p, v, self._rotation(self.n), None
 
@@ -425,7 +528,9 @@ class CatcherCore:
         if self.cp.tripod_mode != 'off':
             s += (f' tripod {self.tracker.mean_nis("tripod"):.1f} (2 ideal), age {min(est.age_tripod, 9.9):.2f}s, '
                   f'{self.tracker.offset_note()}')
-        if self.fsm.state == TRACK and self.go_note:
+        if self.turn_note:
+            s += f' | HOLDING: {self.turn_note}'
+        elif self.fsm.state == TRACK and self.go_note:
             s += f' | go: {self.go_note}'
         if self.fsm.state == APPROACH and self.close_note:
             s += f' | close: {self.close_note}'

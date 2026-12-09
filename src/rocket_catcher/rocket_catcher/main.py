@@ -46,7 +46,7 @@ from . import perception_core as pcore
 from .catch_plan import CloseParams
 from .catcher_config import apply_config
 from .catcher_core import DEBUG_FIELDS, CatcherCore, CoreParams
-from .controller_v5 import CartesianController, cap_joint_speeds, dls_joint_velocities
+from .controller_v5 import CartesianController, cap_joint_speeds, dls_joint_velocities, joint_guard, joint_text
 from .fsm import GripperModel
 from .fsm_v5 import STOP, FsmV5Params
 from .kf_tracker import TrackerParams
@@ -325,6 +325,7 @@ class RocketCatcherV5(Node):
         self.get_logger().info('/catcher/debug fields: ' + ' '.join(DEBUG_FIELDS))
         t_prev = self.now_s()
         last_log = last_pub = 0.0
+        self._joint_note = ''
         state_prev = None
         while rclpy.ok():
             rclpy.spin_once(self, timeout_sec=0.005)
@@ -357,7 +358,14 @@ class RocketCatcherV5(Node):
             else:
                 V = spatial_twist(arm['p'], out.v, out.w)
                 J = jfs.spatial_jacobian(UR7E_TWISTS, arm['q'])
-                qdot, _ = dls_joint_velocities(np.asarray(J, dtype=float), V)
+                qdot, s_min = dls_joint_velocities(np.asarray(J, dtype=float), V)
+                self._joint_note = joint_text(arm['q'], s_min)
+                why = joint_guard(arm['q'], cap_joint_speeds(qdot, min(float(self.args.max_joint_speed), 3.0)), s_min)
+                if why:
+                    self.send_zero()
+                    self.get_logger().error(f'STOPPING: {why}. Free-drive the arm back to a normal pose (gripper '
+                                            'level, pointing at the rocket, camera on top) and start main again')
+                    break
                 if self.args.dry_run:
                     self.send_zero()
                 else:
@@ -370,7 +378,8 @@ class RocketCatcherV5(Node):
                     self.goal_pub.publish(self._pose_msg(out.p_ref, out.R_ref))
             if t - last_log > 1.0:
                 last_log = t
-                self.get_logger().info(('[dry_run] ' if self.args.dry_run else '') + self.core.status(t, arm))
+                self.get_logger().info(('[dry_run] ' if self.args.dry_run else '') + self.core.status(t, arm)
+                                       + f' | {self._joint_note}')
         self.send_zero()
         self.get_logger().info(self.core.fsm.stats_text())
 
