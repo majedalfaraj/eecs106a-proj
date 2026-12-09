@@ -127,6 +127,41 @@ def approach_time(d0, v_max, a_max, omega, amplitude, t_min, t_max):
     return T, f'T {T:.2f} s ({which} limit)'
 
 
+class PushProfile:
+    """Move-in that pushes into the jaws (lab Dec 8, Majed: "push into the bucket"): d goes from d_start to 0
+    (rocket at the jaw centre) at t0 + T, arriving at push_speed instead of stopping, then keeps going at
+    push_speed until d = -push_max and holds there. The first part is a quintic Hermite curve with zero
+    speed and acceleration at the start, speed -push_speed and zero acceleration at the arrival:
+        d(s) = d_start (1 - q(s)) - push_speed T h4(s),   q = 10s^3 - 15s^4 + 6s^5,  h4 = -4s^3 + 7s^4 - 3s^5
+    The palm keeps the rocket in the gripper while the jaws close (a light pendulum is carried along)."""
+
+    def __init__(self, t0, d_start, T, push_speed, push_max):
+        self.t0, self.d_start, self.T = float(t0), float(d_start), max(float(T), 1e-3)
+        self.v, self.push_max = float(push_speed), float(push_max)
+
+    def at(self, t):
+        tau = t - self.t0
+        if tau <= 0.0:
+            return self.d_start, 0.0
+        if tau < self.T:
+            s, T = tau / self.T, self.T
+            q, qd = quintic(s), quintic_rate(s)
+            h4, h4d = -4 * s ** 3 + 7 * s ** 4 - 3 * s ** 5, -12 * s ** 2 + 28 * s ** 3 - 15 * s ** 4
+            return (self.d_start * (1.0 - q) - self.v * T * h4,
+                    (-self.d_start * qd - self.v * T * h4d) / T)
+        d = -self.v * (tau - self.T)
+        if d <= -self.push_max:
+            return -self.push_max, 0.0
+        return d, -self.v
+
+    def t_arrival(self):
+        """When the rocket is at the jaw centre (d = 0)."""
+        return self.t0 + self.T
+
+    def done(self, t):
+        return t >= self.t0 + self.T + self.push_max / max(self.v, 1e-6)
+
+
 class StandoffProfile:
     """d(t): a quintic from d_start to d_end over T (moving in, or backing off to hover)."""
 

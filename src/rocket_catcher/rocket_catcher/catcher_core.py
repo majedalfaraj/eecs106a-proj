@@ -38,8 +38,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .catch_plan import (AxisFilter, CloseParams, StandoffProfile, approach_time, close_check, close_text,
-                         grasp_point_from_top, predicted_relative, UP)
+from .catch_plan import (AxisFilter, CloseParams, PushProfile, StandoffProfile, approach_time, close_check,
+                         close_text, grasp_point_from_top, predicted_relative, quintic, quintic_rate, UP)
 from .controller_v5 import CartesianController
 from .fsm import GripperModel, SlipWatch
 from .fsm_v5 import (APPROACH, BRAKE, CLOSE, HOLD, INSPECT, RELEASE, SEARCH, STATES, STOP, TRACK, VERIFY,
@@ -95,8 +95,15 @@ class CoreParams:
     max_start_turn_deg: float = 60.0   # deg, larger turns to the grasp orientation are refused
     hover_deadband: float = 0.01       # m, TRACK: position error below this is not chased (detection noise)
     hover_ff_deadband: float = 0.05    # m/s, TRACK: estimated rocket speed below this is not fed forward
-    push_through: float = 0.025      # m, the move-in ends this far PAST the grasp point (lab Dec 8: it stopped
-                                       # ~1 inch short and closed on air; pushing the rocket an inch is fine)
+    push_through: float = 0.04       # m, the push ends this far PAST the jaw centre (lab Dec 8: it stopped
+                                       # ~1 inch short and closed on air; jaw opening assumed 5 cm deep)
+    push_speed: float = 0.08         # m/s faster than the rocket at the jaw centre and after it (palm push)
+    close_lead: float = 0.0          # s before reaching the jaw centre that the close toggle is sent
+    back_dist: float = 0.15          # m, after the close: back off (jaws closed) so a missed rocket is > 0.195 m
+                                     # from the camera (0.14 m behind the jaws; the push left it ~4 cm deep)
+    back_check_time: float = 0.8     # s for that back-off
+    look_time: float = 0.5           # s watching after it
+    miss_dist: float = 0.06          # m, rocket seen farther than this from the jaws = missed
     amp_margin: float = 0.02           # m, added to the measured swing amplitude for the move-in budget
     amp_window: float = 2.0            # s (> one swing period, 1.8 s at 0.84 m), window of that measurement
 
@@ -156,6 +163,8 @@ class CatcherCore:
         self._filt = None           # (p_f, v_f) of the low-passed estimate
         self.turn_note = ''
         self._amps = []             # (t, swing amplitude) of the estimate
+        self.bcheck = None          # BackoffCheck after a close
+        self.back = None            # (t0, n) of the back-off after a close
 
     # ------------------------------------------------------------------ inputs
     def set_search_pose(self, p, R):
@@ -332,7 +341,7 @@ class CatcherCore:
             why.append(f'robot speed scaling {s_txt} (slider / safety): not starting a catch')
         # the move-in budget no longer reserves speed for the swing (lab Dec 8: it only ever went for a still
         # rocket): T from the move-in alone; the feedforward follows the swing on top, clipped at v_max
-        T, note = approach_time(self.cp.standoff + self.cp.push_through, self.ctrl.v_max, self.ctrl.a_max, self.omega,
+        T, note = approach_time(self.cp.standoff, self.ctrl.v_max, self.ctrl.a_max, self.omega,
                                 0.0, self.cp.t_min, self.cp.t_max)
         if T is None:
             why.append(note)
@@ -350,7 +359,7 @@ class CatcherCore:
             return False, False, False, 'no arm data'
         t_c = self.closep.contact_time
         t_arr = self.dprof.t_arrival()
-        window = t + t_c >= t_arr - 1e-6
+        window = t >= t_arr - self.cp.close_lead - 1e-6
         late = t > t_arr + self.closep.close_wait
         if not window:
             return False, False, late, ''
@@ -375,7 +384,10 @@ class CatcherCore:
         R, p = arm['R'], arm['p']
         for tm, top in self._tops:
             p_tcp = R.T @ (top - p)
-            self.verify.add_wrist(tm, p_tcp)
+            if self.fsm.state == VERIFY and self.bcheck is not None:
+                g = grasp_point_from_top(top, self.axisf.axis(tm), self.cp.rocket_length, self.cp.grasp_percentile,
+                                         self.cp.top_percentile)
+                self.bcheck.add(tm, float(np.linalg.norm(g - p)))
             if self.fsm.state in (BRAKE, HOLD):
                 self.slip.add(tm, p_tcp)
         for tm, xy in self._trips:
@@ -390,7 +402,8 @@ class CatcherCore:
         self.gripper.tick(t)
         est = self.tracker.state(t)
         self._feed_checks(t, arm)
-        verify_result = self.verify.update(t) if self.fsm.state == VERIFY else None
+        verify_result = (self.bcheck.update(t) if (self.fsm.state == VERIFY and self.bcheck is not None)
+                         else None)
         slipped = self.fsm.state in (BRAKE, HOLD) and self.slip.check(t)
 
         state = self.fsm.state
@@ -423,7 +436,9 @@ class CatcherCore:
             elif a[0] == 'verify' and arm is not None:
                 self.region = top_jaw_region(self.cp.approach_axis, self.cp.closing_axis, arm['R'],
                                              self.cp.grasp_percentile, self.cp.rocket_length, self.cp.top_percentile)
-                self.verify.start(t, self.region)
+                self._start_brake(t, arm)
+                self.back = (float(t), self.n.copy() if self.n is not None else -arm['R'][:, 2].copy())
+                self.bcheck = BackoffCheck(t + self.cp.back_check_time, self.cp.look_time, self.cp.miss_dist)
 
         state = self.fsm.state
         if state == STOP or arm is None:
@@ -472,7 +487,7 @@ class CatcherCore:
                 out.logs.append(('info', f'tripod: largest estimate jump on that approach {100 * self.max_tripod_jump:.1f} cm'))
         elif dst == APPROACH:
             self.max_tripod_jump = 0.0
-            self.dprof = StandoffProfile(t, self.d, -self.cp.push_through, self.T_go)
+            self.dprof = PushProfile(t, self.d, self.T_go, self.cp.push_speed, self.cp.push_through)
             if self.cp.tripod_mode != 'off':
                 out.logs.append(('info', f'tripod {self.cp.tripod_mode}: {self.tracker.offset_note()}'))
         elif dst in STOPPING:
@@ -492,6 +507,13 @@ class CatcherCore:
                 self._start_brake(t, arm)
             p, v, R = self._brake_ref(t)
             return p, v, R, None
+        if state == VERIFY and self.back is not None and self.brake is not None:
+            # jaws closed: stop following, brake what is left of the motion and back off along -n (see BackoffCheck)
+            p, v, R = self._brake_ref(t)
+            t0, n = self.back
+            sb = min(max((t - t0) / self.cp.back_check_time, 0.0), 1.0)
+            return (p - self.cp.back_dist * quintic(sb) * n,
+                    v - self.cp.back_dist * quintic_rate(sb) / self.cp.back_check_time * n, R, None)
         # following states
         est = self.tracker.state(t + self.cp.lead)
         age = est.age_wrist - self.cp.lead if est.valid else float('inf')
@@ -568,3 +590,32 @@ class CatcherCore:
         if self.fsm.state == APPROACH and self.close_note:
             s += f' | close: {self.close_note}'
         return s
+
+
+class BackoffCheck:
+    """Grasp check after the close (lab Dec 8, Majed's rule): the jaws stay closed and the arm backs off
+    back_dist; a rocket in the jaws moves with them and stays ~0.14 m from the wrist camera, inside the D435i
+    minimum depth (0.195 m at 848x480), so it is NOT seen; a missed rocket stays hanging and is seen >= 0.25 m
+    away. Over look_time after the back-off: >= min_samples grasp points farther than miss_dist from the jaw
+    centre -> 'missed' (open, track again), otherwise 'held'. A missed rocket that swung out of view reads as
+    held: harmless (r releases), and a real catch is never dropped on missing data."""
+
+    def __init__(self, t_watch, look_time=0.5, miss_dist=0.06, min_samples=3):
+        self.t_watch, self.look_time, self.miss_dist, self.min_samples = (float(t_watch), float(look_time),
+                                                                          float(miss_dist), int(min_samples))
+        self.far, self.near = [], []
+        self.done = False
+
+    def add(self, t, dist):
+        if t >= self.t_watch:
+            (self.far if dist > self.miss_dist else self.near).append(float(dist))
+
+    def update(self, t):
+        if self.done or t < self.t_watch + self.look_time:
+            return None
+        self.done = True
+        if len(self.far) >= self.min_samples:
+            return 'missed', (f'after backing off the rocket is still seen {100 * float(np.median(self.far)):.0f} cm '
+                              f'from the jaws ({len(self.far)} points): opening and trying again')
+        return 'held', (f'after backing off the rocket is not seen away from the jaws ({len(self.far)} far, '
+                        f'{len(self.near)} near points)')
