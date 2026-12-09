@@ -32,7 +32,7 @@ import time
 
 import numpy as np
 import rclpy
-from geometry_msgs.msg import PointStamped, PoseStamped, Vector3Stamped
+from geometry_msgs.msg import PointStamped, PoseStamped, Vector3Stamped, WrenchStamped
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import JointState
@@ -62,6 +62,7 @@ from .fsm_v5 import STOP, FsmV5Params
 from .kf_tracker import TrackerParams
 from .kinematics import UR7E_TWISTS, quat_to_rot, rot_to_quat, spatial_twist
 from . import poses as saved_poses
+from .dock import Docker
 from .readiness import tcp_point_velocity
 
 logging.basicConfig(level=logging.INFO)
@@ -73,6 +74,7 @@ G_TCP[2, 3] = GRIPPER_LENGTH
 JOINT_STATE_TIMEOUT = 0.1             # s
 TF_TIMEOUT = 0.2                      # s
 SPEED_SCALING_TOPIC = '/speed_scaling_state_broadcaster/speed_scaling'
+FORCE_TOPIC = '/force_torque_sensor_broadcaster/wrench'
 # rad/s^2, largest change of any joint speed command per second. Lab Dec 8, 11:15 PM: the robot powered off with
 # C306A3 "received joint acceleration target is invalid" (then C271A1 / C281A3 joint fault): the commands stepped
 # (go, back-off, zero on a stop). Every command, zeros included, now ramps at this rate (whole vector scaled, so
@@ -126,6 +128,11 @@ class RocketCatcherV5(Node):
         if a.tripod_mode != 'off':
             self.create_subscription(PointStamped, '/tripod/rocket_pose_base', self.tripod_callback, 10)
         self.create_subscription(Float64, SPEED_SCALING_TOPIC, self.scaling_callback, 10)
+        # docking ('d' + Enter while holding): UR7e built-in force/torque sensor for the touch-down
+        self.dock = None
+        self._force, self._force_t = None, -1.0
+        self._q_start0 = None
+        self.create_subscription(WrenchStamped, FORCE_TOPIC, self.force_callback, 10)
         self._scaling_prev = 1.0
         self._safety_prev = 1
         self._hist = []
@@ -389,10 +396,73 @@ class RocketCatcherV5(Node):
         try:
             if sys.stdin is not None and sys.stdin.isatty() and select.select([sys.stdin], [], [], 0.0)[0]:
                 line = sys.stdin.readline().strip()
-                if line:
+                if line.lower() in ('d', 'dock'):
+                    self.request_dock()
+                elif line:
                     self.core.command(line)
         except Exception:
             pass
+
+    # ------------------------------------------------------------------ docking (dock.py)
+    def force_callback(self, msg):
+        f = msg.wrench.force
+        self._force, self._force_t = np.array([f.x, f.y, f.z]), self.now_s()
+
+    def request_dock(self):
+        """'d' + Enter: confirmed catch, put the rocket down at the saved 'dock' pose. Only while it HOLDS the
+        rocket (after the back-off check said held, or 'h'), so a retry never docks."""
+        state = self.core.fsm.state
+        if self.dock is not None:
+            self.get_logger().info('d: already docking')
+            return
+        if state not in ('HOLD', 'BRAKE') or not self.core.gripper.is_closed():
+            self.get_logger().warn(f'd ignored: not holding the rocket (state {state}, jaws {self.core.gripper.state})'
+                                   '; if it really holds it, press h first')
+            return
+        poses = saved_poses.load_poses(saved_poses.DEFAULT_FILE)
+        if 'dock' not in poses:
+            self.get_logger().error(f"d: no 'dock' pose in {saved_poses.DEFAULT_FILE} "
+                                    '(ros2 run rocket_catcher pose save dock)')
+            return
+        q_touch = saved_poses.entry_joints(poses['dock_touch']) if 'dock_touch' in poses else None
+        self.dock = Docker(saved_poses.entry_joints(poses['dock']), self._q_start0, q_touch)
+        self.get_logger().info('DOCKING: to the dock pose, down until it touches, open, up, back to the start'
+                               + (' (dock_touch pose found)' if q_touch is not None else ''))
+
+    def dock_step(self, t, arm):
+        """One tick of docking instead of the catcher. Returns False when docking is finished."""
+        force = self._force if (self._force is not None and t - self._force_t < 0.2) else None
+        mode, cmd, events = self.dock.tick(t, arm, force)
+        for text in self.dock.logs:
+            self.get_logger().info(text)
+        self.dock.logs = []
+        if 'open' in events:
+            if self.core.gripper.request('open', t):
+                self.get_logger().info('Gripper: open (toggle)')
+                self.toggle_gripper('open')
+        if 'done' in events:
+            self.get_logger().info('DOCKED. Run main again to catch again.')
+            return False
+        if mode == 'stop':
+            self.send_zero()
+            return True
+        if mode == 'joint':
+            qdot = np.asarray(cmd, dtype=float)
+            s_min = 1.0
+        else:
+            v, w = cmd
+            J = jfs.spatial_jacobian(UR7E_TWISTS, arm['q'])
+            qdot, s_min = dls_joint_velocities(np.asarray(J, dtype=float), spatial_twist(arm['p'], v, w))
+        why = joint_guard(arm['q'], cap_joint_speeds(qdot, self.joint_speed_cap()), s_min)
+        if why:
+            self.send_zero()
+            self.get_logger().error(f'DOCKING STOPPED: {why}')
+            return False
+        if self.args.dry_run:
+            self.send_zero()
+        else:
+            self.send_velocity(qdot)
+        return True
 
     # ------------------------------------------------------------------ publishing
     def _pose_msg(self, p, R):
@@ -445,6 +515,7 @@ class RocketCatcherV5(Node):
             rclpy.spin_once(self, timeout_sec=0.05)
             arm = self.arm_state(self.now_s())
         self.core.set_search_pose(arm['p'], arm['R'])
+        self._q_start0 = np.asarray(arm['q'], dtype=float).copy()
         self.get_logger().info(f'Start (search) pose of grasp_tcp: {np.round(arm["p"], 3).tolist()}')
         _, s_min0 = dls_joint_velocities(np.asarray(jfs.spatial_jacobian(UR7E_TWISTS, arm['q']), dtype=float),
                                          np.zeros(6))
@@ -468,6 +539,17 @@ class RocketCatcherV5(Node):
             t_prev = t
             self.poll_keyboard()
             arm = self.arm_state(t)
+            if self.dock is not None:
+                if arm is None:
+                    self.send_zero()
+                    continue
+                if not self.dock_step(t, arm):
+                    break
+                if t - last_log > 1.0:
+                    last_log = t
+                    self.get_logger().info(f'DOCK {self.dock.phase} | z {arm["p"][2]:.3f} | '
+                                           + ('force ok' if self._force is not None else 'no force data'))
+                continue
             out = self.core.tick(t, dt, arm)
             for level, text in out.logs:
                 # two call sites: rclpy refuses a different severity from the same line ("Logger severity
