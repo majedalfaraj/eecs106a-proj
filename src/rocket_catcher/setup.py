@@ -7,7 +7,7 @@ package_name = 'rocket_catcher'
 
 setup(
     name=package_name,
-    version='0.4.0',
+    version='0.5.0',
     packages=find_packages(exclude=['test']),
     data_files=[
         ('share/ament_index/resource_index/packages',
@@ -21,12 +21,14 @@ setup(
     zip_safe=True,
     maintainer='ee106a-team',
     maintainer_email='ee106a-team@todo.todo',
-    description='EECS C106A rocket catcher v4',
+    description='EECS C106A rocket catcher v5',
     license='TODO: License declaration',
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
             'main = rocket_catcher.main:main',
+            'main_v4 = rocket_catcher.main_v4:main',
+            'score_predictors = rocket_catcher.score_predictors:main',
             'tf = rocket_catcher.static_tf_transform:main',
             'process_pointcloud = rocket_catcher.process_pointcloud:main',
             'hsv_tuner = rocket_catcher.hsv_tuner:main',

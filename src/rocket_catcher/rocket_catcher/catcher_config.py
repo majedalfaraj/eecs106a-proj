@@ -52,20 +52,21 @@ def load_defaults(path, parser):
     return {k: _convert(k, actions[k], v, path) for k, v in data.items()}
 
 
-def default_path():
-    """<package share>/config/catcher.yaml, or None when the package index is unavailable."""
+def default_path(name=DEFAULT_FILE):
+    """<package share>/config/<name> (catcher.yaml for main, catcher_v4.yaml for main_v4), or None when the
+    package index is unavailable."""
     try:
         from ament_index_python.packages import get_package_share_directory
-        return os.path.join(get_package_share_directory('rocket_catcher'), 'config', DEFAULT_FILE)
+        return os.path.join(get_package_share_directory('rocket_catcher'), 'config', name)
     except Exception:
         return None
 
 
-def apply_config(parser, argv):
+def apply_config(parser, argv, default_file=DEFAULT_FILE):
     """Load --config (or the default file) into the parser's defaults. Returns the path used, or None.
     --config none skips the file."""
     pre, _ = parser.parse_known_args(argv)
-    path = pre.config if pre.config else default_path()
+    path = pre.config if pre.config else default_path(default_file)
     if path is None or path == 'none':
         return None
     path = os.path.expanduser(path)

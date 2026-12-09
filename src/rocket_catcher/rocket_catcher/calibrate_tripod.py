@@ -6,8 +6,9 @@ Two sources, the board file first:
    frame. This node chains in colour <- depth from the RealSense's own TF (the tripod's rocket points are in
    its depth frame, ~1.5 cm away) and uses it at once. The file is checked every second and reloaded when it
    changes, so running the board script while bringup is up is enough: no restart. The rocket pairs below
-   then only CHECK it (median wrist-vs-tripod distance; above board_check_max for board_check_hold s = tripod
-   off until the board calibration is rerun). They never refit it.
+   then only CHECK it (median wrist-vs-tripod distance, in x, y only by default (board_check_xy): the
+   upward-looking camera sees the bottom cap, not the centroid; above board_check_max for board_check_hold
+   s = tripod off until the board calibration is rerun). They never refit it.
 2. No board file: the self-calibration from the rocket below.
 
 How: the wrist camera already gives the rocket in base_link (/rocket_pose, through forward kinematics and
@@ -59,7 +60,8 @@ class TripodCalibrator(Node):
         self.board_file = os.path.expanduser(self.declare_parameter(
             'calibration_file', '~/table_camera_calibration.yaml').value)
         self.health = tp.BoardHealth(limit=float(self.declare_parameter('board_check_max', 0.04).value),
-                                     hold=float(self.declare_parameter('board_check_hold', 5.0).value))
+                                     hold=float(self.declare_parameter('board_check_hold', 5.0).value),
+                                     xy_only=bool(self.declare_parameter('board_check_xy', True).value))
         self.board = None                         # tp.BoardCalibration from the board file
         self.board_mtime = None
         self.board_ok = True                      # False after the health check failed (until the file changes)

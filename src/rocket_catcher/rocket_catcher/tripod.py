@@ -224,8 +224,10 @@ class BoardHealth:
     (pairs at the same stamp) must not stay above `limit` for `hold` s. Only checks, never refits: a wrong
     but confident calibration is worse than none."""
 
-    def __init__(self, limit=0.04, hold=5.0, window=40):
-        self.limit, self.hold, self.window = limit, hold, window
+    def __init__(self, limit=0.04, hold=5.0, window=40, xy_only=False):
+        # xy_only: compare x, y only. A camera looking UP at the rocket sees its bottom cap, ~7 cm below the
+        # wrist camera's centroid, so a 3D distance turned a correct board calibration off (Dec 8 lab).
+        self.limit, self.hold, self.window, self.xy_only = limit, hold, window, xy_only
         self.bad_since = None
         self.error = float('nan')
 
@@ -238,7 +240,10 @@ class BoardHealth:
             return True
         p_cam = np.asarray(p_cam[-self.window:], dtype=float)
         moved = p_cam @ g_base_cam[:3, :3].T + g_base_cam[:3, 3]
-        self.error = float(np.median(np.linalg.norm(np.asarray(p_base[-self.window:], dtype=float) - moved, axis=1)))
+        diff = np.asarray(p_base[-self.window:], dtype=float) - moved
+        if self.xy_only:
+            diff = diff[:, :2]
+        self.error = float(np.median(np.linalg.norm(diff, axis=1)))
         if self.error <= self.limit:
             self.bad_since = None
             return True

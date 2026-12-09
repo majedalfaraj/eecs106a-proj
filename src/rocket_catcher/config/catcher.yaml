@@ -1,82 +1,78 @@
-# Defaults for `ros2 run rocket_catcher main`. Anything typed on the command line overrides this file
-# (e.g. `main --Kp 3`). Names are the command-line options without the dashes; a typo is refused at startup.
-# After editing: colcon build, then source install/setup.bash. Another file: main --config <path>.
+# Defaults for `ros2 run rocket_catcher main` (v5). The command line overrides this file (e.g. `main --Kp 3`).
+# After editing: colcon build, then source install/setup.bash. The Dec 4-8 version runs with `main_v4`
+# (its own file: catcher_v4.yaml).
 #
-# Values marked MEASURED were measured on the lab UR7e on 2026-12-04. Everything else is a starting value.
-# Not in this file: fingertip distance from the flange (GRIPPER_LENGTH 0.14 m, static_tf_transform.py, lab 5),
-# camera position on the wrist (lab 7 transform), rocket colour (config/rockets/<color>.yaml, hsv_tuner) and the
-# point threshold (rocket_min_points, also in the colour profile).
+# MEASURED = measured on the lab UR7e. MEASURE = a starting value that the lab steps measure. Everything else
+# is derived in the module named next to it (sources in the module docstrings).
 
-# --- gripper ---
-closing_axis: "-x"        # MEASURED: fingers move along grasp_tcp's red (x) arrow
-close_time: 0.5           # s, MEASURED: ~0.35 s of finger motion on 120 fps video, plus margin
-open_time: 0.5            # s, MEASURED: ~0.34 s of finger motion, plus margin
-gripper_start: open       # open | closed | unknown (/toggle_gripper has no feedback)
+# --- where to grab (catch_plan.py) ---
+grasp_percentile: 10.0    # % of the rocket length from the BOTTOM where the jaws aim (Majed, Dec 8: aim low so
+                          # the camera, 13 cm above the jaws, keeps the top in view). 10 % = 1.7 cm above the end
+rocket_length: 0.165      # m, MEASURED (6.5 in)
+closing_axis: "-x"        # MEASURED: fingers move along grasp_tcp x (puts the camera above the jaws)
+approach_axis: z
 
-# --- rocket ---
-rocket_length: 0.165      # m, MEASURED: 6.5 in with a ruler
-color: null               # e.g. pink: push config/rockets/pink.yaml (or ~/rocket_profiles/pink.yaml) at startup
-track_point: centroid     # centroid | top (top is steadier when the rocket is partly out of view)
-grasp_offset: null        # m along the rocket axis from the tracked point; null = -0.03 (centroid) / -0.05 (top)
+# --- approach (catch_plan.py: T from the speed / acceleration budget) ---
+standoff: 0.20            # m, hover distance (camera ~0.33 m from the rocket, above the D435i minimum depth)
+blind_distance: 0.07      # m, wrist depth expected to drop out below this standoff (848x480 min-Z 0.195 m
+                          # minus the camera's 0.126 m to the jaw axis)
+lead: 0.05                # s, reference uses the estimate this far ahead (command delay)
+t_min: 0.8                # s, shortest move-in. Trial setting: lower to 0.6 once the close-check numbers are small
+t_max: 1.4                # s, longest move-in worth trying
+back_time: 0.6            # s to back off to hover after a skipped close / release
+swing_amplitude: 0.10     # m, MEASURE: half the side-to-side travel of the swings you will make
+line_length: 0.84         # m, MEASURE with a tape: rod tip to the middle of the rocket. Sets the swing period;
+                          # 20 % off cuts simulated catches from ~90 % to ~40 %
 
-# --- approach: AGGRESSIVE (Dec 4, Majed: "quick action, no hesitation"). Safer old values in comments ---
-standoff: 0.15            # m, hover distance in TRACK (bigger = wider camera view)
-center_camera: 1.0        # 1 = hover with the CAMERA aimed at the rocket (keeps it mid-frame), 0 = jaws aimed
-                          # at it (rocket at the image edge: the camera is 13 cm off the jaw axis). Fades out
-                          # during the move-in, so the jaws still end on the grasp point
-approach_time: 0.7        # s, duration of the move-in (was 1.0)
-close_standoff: 0.04      # m, start closing the jaws this far out and commit (0 = close at the end)
-approach_abort_error: 0.10  # m, arm this far off the moving target aborts the approach (was 0.06)
-blind_standoff: 0.08      # m, below this the camera is too close and the attempt is committed
-approach_axis: z          # grasp_tcp axis that points at the rocket
-rocket_speed_max: 1.0     # m/s, the rocket must be slower than this to start the approach (was 0.30)
+# --- controller (controller_v5.py) ---
+Kp: 3.3                   # 1/s = 1 / (2 x 0.15 s delay) (SIMC). Starting value
+Ki: 0.0                   # off; if used: Ki = Kp / (8 x 0.15 s) = 2.7 with conditional integration
+v_max: 0.8                # m/s tcp speed limit (rocket w A = 0.34 m/s at A 0.10 + the move-in)
+a_max: 4.0                # m/s^2
+max_joint_speed: 1.5      # rad/s per joint
+speed_slider: 1.0         # set ONCE at startup (fixed, never divided out). Use the value the lab allows; below 1
+                          # the arm can only follow slower swings (lower swing_amplitude to match)
+min_speed_scaling: 0.9    # robot reports less (slider or its own safety slow-down): no new catch starts
+search_speed: 0.15        # m/s going home
+brake_decel: 0.5          # m/s^2 after a catch
 
-# --- when to go in (readiness). All must pass for hold_time. Status line "fail [...]" names the blockers ---
-position_error_max: 0.05  # m, arm within this of the hover point (was 0.03)
-orientation_error_max: 20.0  # deg (was 10)
-relative_speed_max: 0.50  # m/s, arm vs hover-point velocity (was 0.20)
-fit_residual_max: 0.05    # m, scatter of the rocket position (was 0.02)
-hold_time: 0.0            # s, all checks passing this long (was 0.3); 0 = go on the first good tick
-max_retries: 0            # misses in a row before waiting for 'g' (0 = never wait)
-retrack: 1                # 1 = after a miss, track again right away (no trip home); 0 = go home first
-unseen_result: holding    # holding | missed: grasp check result when the rocket is hidden after the clamp
+# --- gripper and the close check (catch_plan.close_check) ---
+gripper_start: open
+close_time: 0.5           # s, MEASURED (0.35 s of finger motion + margin)
+open_time: 0.5            # s, MEASURED
+contact_time: 0.30        # s, toggle -> pads TOUCH the rocket. MEASURE (film it): 0.35 s x (85 - 29) / 85 + service delay
+follow_time: 0.25         # s the jaws keep following after contact before checking the grasp
+jaw_open_width: 0.085     # m, MEASURE: open gap between the pads
+finger_width: 0.022       # m, MEASURE: pad size along the rocket
+min_overlap: 0.010        # m of pad that must be on the rocket (the pads may hang below the bottom end)
+depth_in: 0.030           # m the rocket may sit past the pad centre toward the palm. MEASURE
+depth_out: 0.019          # m it may sit short of the pad centre (half the pad length). MEASURE
+calib_error: 0.010        # m, camera + TCP calibration error bound. MEASURE (touch test, lab step)
+tilt_max: 20.0            # deg, rocket tilt vs the jaws
+close_wait: 0.25          # s past the planned arrival the check may still pass, then the close is skipped
+p_min: 0.3                # close when the predicted capture probability is at least this. In the closed-loop
+                          # simulation good closes sit at P 0.3-0.45 (the tracker's sigma is cautious); status
+                          # prints P for every close and skip, so raise it once the lab numbers show the spread
 
-# --- workspace (base_link, m); where grasp_tcp may go. Not measured yet (computer sits at y ~ 0.875) ---
-workspace_min: [-0.60, 0.15, 0.00]
+# --- tracker (kf_tracker.py) and timing ---
+motion_model: pendulum    # pendulum (x, y swing about a hand-moved pivot) | cv (damped constant velocity).
+                          # Simulation: cv misses a 10 cm swing by ~6 cm at contact, pendulum by ~1-2 cm
+accel_noise: 0.1          # m/s^2, what the pendulum model misses. Raise if "NIS wrist" stays well above 3
+pivot_speed: 0.03         # m/s, how fast your hand moves the rod tip
+tau: 0.35                 # s, velocity correlation time (Singer model, z and the cv model)
+sigma_wrist: 0.015        # m, wrist grasp-point noise. Check: status "NIS wrist" should be ~3
+sigma_tripod: 0.020       # m, tripod x, y noise. Check: "NIS tripod" should be ~2
+stale_age: 0.25           # s, newest point older than this = stale (no go; approach aborts outside the blind zone)
+blind_max: 1.0            # s with no point from either camera before an approach is given up
+lost_timeout: 0.3         # s, TRACK holds still when the wrist estimate is older
+lost_hold: 1.5            # s without the rocket in TRACK before going home
+max_stamp_skew: 0.2       # s, warn when a point is this old on arrival
+workspace_min: [-0.60, 0.15, 0.00]   # m, base_link box for grasp_tcp. PLACEHOLDER
 workspace_max: [0.60, 0.85, 0.80]
 
-# --- detection timing ---
-latency: 0.25             # s, aim this far ahead of the newest detection. MEASURED Dec 4 (analyze_run): arm trails
-                          # its target by 0.255 s at Kp 6, slider 0.5. Re-measure after changing Kp or the slider
-swing_model: 1            # 1 = predict the swing as a pendulum whose pivot drifts (you move the rod); 0 = polynomial
-swing_length: 0.0         # m, 0 = fit it. Dec 4 run: median 0.84 m but spread 0.69-1.26 (rod moved), so keep fitting
-swing_timing: 1           # 1 = go in so the jaws arrive at the end of a swing (rocket slowest)
-catch_lead: 0.0           # s from the go to the grab; 0 = approach_time + 0.1
-slow_speed: 0.12          # m/s, predicted speed at the grab that counts as a good moment
-max_timing_wait: 1.5      # s ready without a good moment before going anyway
-max_extrapolation: 0.5    # s, max prediction ahead; also how long the jaws follow the rocket's heading blind
-gate_min: 0.10            # m, detections jumping farther than this are outliers (code default 0.05; real rocket jumps)
-lost_timeout: 0.45        # s without a detection before the rocket counts as lost
-age_max: 0.35             # s, newest detection must be younger than this to approach
-detection_rate_min: 0.6   # share of processed frames with a detection, to approach (was 0.8)
-search_detection_min: 0.7 # same, to go from SEARCH to TRACK
-stamp: camera             # camera | arrival
-max_stamp_skew: 0.2       # s, warn when a detection is older than this when it reaches main
+# --- tripod (bringup tripod:=true; no effect without it) ---
+tripod_mode: steer        # off | passive (offset and disagreement logged only) | steer (x, y fused in APPROACH / CLOSE)
+tripod_offset_max: 0.04   # m, learned wrist-vs-tripod x, y offset above this: tripod not used
 
-# --- tripod camera (bringup tripod:=true; no effect without it) ---
-tripod: 1                 # 1 = when going in (APPROACH / CLAMP), fill in with tripod points while the wrist camera has lost the rocket
-tripod_after: 0.15        # s, the tripod fills in only when the newest wrist point is older than this (simulation value)
-tripod_offset_max: 0.05   # m, wrist-vs-tripod offset learned while hovering; larger = bad calibration, tripod skipped that try
-tripod_mode: handover     # off | fallback (only when the wrist lost the rocket) | handover (tripod steers the close end)
-tripod_handover: 0.10     # m, approach standoff below which the tripod steers (handover). Tune from the lab test
-tripod_fresh: 0.10        # s, the tripod keeps steering only while its newest point is younger than this
-tripod_max_step: 0.03     # m, a tripod point farther than this from the estimate is pulled in (one bad frame = a nudge)
-
-# --- controller (lab 7) ---
-max_joint_speed: 1.5      # rad/s, cap on each joint speed command (lab 7: 1.0; UR7e hardware ~3). Raise in steps
-target_tau: 0.08          # s, smooths the rocket position the arm follows (0 = off; arm shook without it)
-speed_slider: 0.5         # pendant speed slider set at startup (0-1], null = leave it. The UR scales our velocity
-                          # commands by it: at 0.2 the arm trailed the rocket (Dec 4). Raise step by step, e-stop ready.
-Kp: 7.0                   # lab 7 value; first runs on a new setup: main --Kp 3
-Kd: 0.0                   # lab 7 used 2 * 0.1 (null); its kick on every detection step shook the arm (Dec 4)
-Ki: null                  # null = 1 / 0.1 (lab 7)
+# --- startup ---
+color: null               # e.g. pink: push ~/rocket_profiles/pink.yaml at startup

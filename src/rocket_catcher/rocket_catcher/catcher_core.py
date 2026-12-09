@@ -1,0 +1,432 @@
+"""The catcher's logic for main v5, one tick at a time (pure Python + numpy, no ROS, so the same code runs
+in the unit tests and the closed-loop test).
+
+main.py feeds it the camera points (with their camera stamps), the arm's tcp pose and velocity, operator
+commands and the robot's speed scaling, and sends the velocity it returns. Everything is in base_link.
+
+Per tick:
+  1. tracker estimate of the grasp point (kf_tracker), `lead` s ahead (command delay).
+  2. go check (TRACK) or close check (APPROACH) against the last reference and the measured arm
+     (catch_plan), grasp verification / slip watch from the newest points.
+  3. state machine step (fsm_v5) and its actions (gripper toggles, verification start).
+  4. reference for the new state:
+       TRACK / APPROACH / CLOSE / VERIFY:  p_ref = p_grasp - d(t) n,   v_ff = v_grasp - d'(t) n
+         n = horizontal direction from the robot base to the rocket (low-passed in TRACK, frozen from the go
+         on), d = standoff profile (hover d0 in TRACK, quintic to 0 in APPROACH, 0 after), level gripper
+         with the jaws closing horizontally (build_grasp_rotation with a = up).
+       TRACK with the wrist estimate older than lost_timeout: hold still (no feedforward).
+       BRAKE / HOLD / INSPECT / RELEASE: constant deceleration from the last command to zero, then hold.
+       SEARCH: back to the start pose at search_speed.
+  5. controller_v5 (v = v_ff + Kp e, rate and speed limits) -> linear and angular velocity.
+"""
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .catch_plan import (AxisFilter, CloseParams, StandoffProfile, approach_time, close_check, close_text,
+                         grasp_point_from_top, predicted_relative, UP)
+from .controller_v5 import CartesianController
+from .fsm import GripperModel, SlipWatch
+from .fsm_v5 import (APPROACH, BRAKE, CLOSE, HOLD, INSPECT, RELEASE, SEARCH, STATES, STOP, TRACK, VERIFY,
+                     CatcherFsmV5, FsmV5Inputs, FsmV5Params, VerifyV5, top_jaw_region)
+from .grasp_reference import build_grasp_rotation, clamp_to_workspace, in_workspace
+from .kf_tracker import GraspTracker, TrackerParams
+
+FOLLOW = (TRACK, APPROACH, CLOSE, VERIFY)
+STOPPING = (BRAKE, HOLD, INSPECT, RELEASE)
+TRIPOD_MODES = ('off', 'passive', 'steer')
+
+DEBUG_FIELDS = ('t', 'state', 'gx', 'gy', 'gz', 'gvx', 'gvy', 'gvz', 'sx', 'sy', 'sz',
+                'rx', 'ry', 'rz', 'ffx', 'ffy', 'ffz', 'vx', 'vy', 'vz', 'tx', 'ty', 'tz', 'tvx', 'tvy', 'tvz',
+                'd', 'age_wrist', 'age_tripod', 'nis_wrist', 'nis_tripod', 'trip_dx', 'trip_dy',
+                'close_side', 'close_depth', 'close_along', 'close_ok', 'scaling')
+
+
+@dataclass
+class CoreParams:
+    grasp_percentile: float = 10.0     # % of the rocket length from the bottom where the jaws aim
+    top_percentile: float = 95.0       # percentile perception reports as the top (/rocket_top)
+    rocket_length: float = 0.165       # m, MEASURED
+    approach_axis: str = 'z'
+    closing_axis: str = '-x'           # MEASURED (puts the camera above the jaws)
+    standoff: float = 0.20             # m, hover distance d0 (camera ~0.33 m from the rocket)
+    blind_distance: float = 0.07       # m, below this standoff the wrist depth is expected to drop out
+    lead: float = 0.05                 # s, the reference uses the estimate this far ahead (command delay)
+    t_min: float = 0.8                 # s, shortest move-in (trial setting; lower once contact error is small)
+    t_max: float = 1.4                 # s, longest move-in worth trying
+    back_time: float = 0.6             # s to back off to hover after a skipped close or a release
+    swing_amplitude: float = 0.10      # m, A for the motion budget (same as TrackerParams)
+    line_length: float = 0.84          # m
+    search_speed: float = 0.15         # m/s cap going home
+    capture_speed: float = 0.30        # m/s cap while the arm is > capture_dist from the reference
+    capture_dist: float = 0.10
+    brake_decel: float = 0.5           # m/s^2 (peak force on the rocket = mass * this)
+    hover_tol: float = 0.03            # m, arm within this of the hover reference to go
+    settle_time: float = 0.3           # s at hover before a go
+    lost_timeout: float = 0.3          # s, TRACK holds still when the wrist estimate is older
+    min_speed_scaling: float = 0.9     # robot speed scaling below this: no new catch
+    n_tau: float = 0.3                 # s, low-pass of the approach direction in TRACK
+    workspace_min: tuple = (-0.60, 0.15, 0.00)
+    workspace_max: tuple = (0.60, 0.85, 0.80)
+    workspace_min_radius: float = 0.25
+    tripod_mode: str = 'steer'         # off | passive (only logged) | steer (x, y fused in APPROACH / CLOSE)
+
+
+@dataclass
+class TickOut:
+    active: bool = False
+    v: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    w: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    p_ref: np.ndarray = None
+    R_ref: np.ndarray = None
+    gripper: list = field(default_factory=list)       # 'open' / 'close' toggles to send now
+    logs: list = field(default_factory=list)          # (level, text)
+    debug: list = field(default_factory=list)
+
+
+class CatcherCore:
+    def __init__(self, cp=None, tp=None, closep=None, fp=None, controller=None, gripper=None):
+        self.cp = cp or CoreParams()
+        if self.cp.tripod_mode not in TRIPOD_MODES:
+            raise ValueError(f'tripod_mode must be one of {TRIPOD_MODES}')
+        self.tp = tp or TrackerParams()
+        self.closep = closep or CloseParams()
+        self.fp = fp or FsmV5Params(contact_time=self.closep.contact_time)
+        self.ctrl = controller or CartesianController(kp=self.closep.kp)
+        self.gripper = gripper or GripperModel('open', 0.5, 0.5)
+        self.tracker = GraspTracker(self.tp)
+        self.axisf = AxisFilter()
+        self.fsm = CatcherFsmV5(self.fp)
+        self.verify = VerifyV5()
+        self.slip = SlipWatch()
+        self.region = None
+        self.omega = math.sqrt(9.81 / self.cp.line_length)
+        self.wmin = np.asarray(self.cp.workspace_min, dtype=float)
+        self.wmax = np.asarray(self.cp.workspace_max, dtype=float)
+        self.search_p = None
+        self.search_R = None
+        self.n = None
+        self.dprof = None
+        self.T_go = None
+        self.p_ref = None
+        self.R_ref = None
+        self.brake = None           # (t0, p0, v0, T_b, R)
+        self.scaling = None         # (t, value 0-1)
+        self.commands = []
+        self._tops = []             # (t, p_top) since the last tick
+        self._trips = []            # (t, xy) since the last tick
+        self.go_note = ''
+        self.close_note = ''
+        self.close_info = None
+        self.tripod_note = ''
+        self.max_tripod_jump = 0.0  # m, largest estimate correction by one tripod point on this approach
+        self.trip_diff = np.full(2, np.nan)
+        self.d = self.cp.standoff
+        self._lost_anchor = None
+
+    # ------------------------------------------------------------------ inputs
+    def set_search_pose(self, p, R):
+        self.search_p = np.asarray(p, dtype=float).copy()
+        self.search_R = np.asarray(R, dtype=float).copy()
+
+    def add_axis(self, t, axis):
+        self.axisf.add(t, axis)
+
+    def add_top(self, t, p_top):
+        """/rocket_top (base_link, camera stamp) -> grasp point -> tracker."""
+        p_top = np.asarray(p_top, dtype=float)
+        g = grasp_point_from_top(p_top, self.axisf.axis(t), self.cp.rocket_length, self.cp.grasp_percentile,
+                                 self.cp.top_percentile)
+        self.tracker.add_wrist(t, g)
+        self._tops.append((float(t), p_top))
+        return g
+
+    def add_tripod(self, t, xy):
+        """/tripod/rocket_pose_base x, y. Learns the offset while hovering, steers only in APPROACH / CLOSE."""
+        if self.cp.tripod_mode == 'off':
+            return None
+        learn = self.fsm.state == TRACK
+        fuse = self.cp.tripod_mode == 'steer' and self.fsm.state in (APPROACH, CLOSE)
+        diff = self.tracker.add_tripod(t, xy, learn=learn, fuse=fuse)
+        if fuse and self.tracker.offset_ok():
+            self.max_tripod_jump = max(self.max_tripod_jump, self.tracker.last_tripod_correction)
+        if diff is not None:
+            self.trip_diff = diff
+        self._trips.append((float(t), np.asarray(xy, dtype=float)[:2]))
+        return diff
+
+    def set_speed_scaling(self, t, value):
+        self.scaling = (float(t), float(value))
+
+    def command(self, text):
+        self.commands.append(text)
+
+    # ------------------------------------------------------------------ helpers
+    def _rotation(self, n):
+        return build_grasp_rotation(UP, n, self.cp.approach_axis, self.cp.closing_axis)
+
+    def _update_n(self, p_g, dt):
+        h = np.array([p_g[0], p_g[1], 0.0])
+        r = np.linalg.norm(h)
+        if r < 0.05:
+            return
+        n_raw = h / r
+        if self.n is None:
+            self.n = n_raw
+            return
+        alpha = 1.0 - math.exp(-max(dt, 0.0) / self.cp.n_tau)
+        n = self.n + alpha * (n_raw - self.n)
+        self.n = n / np.linalg.norm(n)
+
+    def _start_brake(self, t, arm):
+        v0 = self.ctrl.v_prev.copy()
+        p0 = arm['p'].copy() if arm is not None else (self.p_ref.copy() if self.p_ref is not None else np.zeros(3))
+        R = arm['R'].copy() if arm is not None else (self.R_ref if self.R_ref is not None else np.eye(3))
+        T_b = float(np.linalg.norm(v0)) / self.cp.brake_decel if self.cp.brake_decel > 0 else 0.0
+        self.brake = (float(t), p0, v0, T_b, R)
+
+    def _brake_ref(self, t):
+        t0, p0, v0, T_b, R = self.brake
+        tau = t - t0
+        if T_b <= 0.0 or tau >= T_b:
+            return p0 + v0 * (0.5 * T_b), np.zeros(3), R
+        return p0 + v0 * (tau - tau * tau / (2 * T_b)), v0 * (1.0 - tau / T_b), R
+
+    def _current_d(self, est, arm):
+        if est is None or not est.valid or arm is None or self.n is None:
+            return self.cp.standoff
+        return float(np.clip((est.p - arm['p']) @ self.n, 0.0, self.cp.standoff + 0.1))
+
+    def _scaling_ok(self, t):
+        if self.scaling is None or t - self.scaling[0] > 1.0:
+            return True, 'unknown'
+        return self.scaling[1] >= self.cp.min_speed_scaling, f'{self.scaling[1]:.2f}'
+
+    # ------------------------------------------------------------------ go / close checks
+    def _go_check(self, t, est, arm):
+        why = []
+        if not est.locked:
+            why.append('not locked')
+        if est.age_wrist >= self.fp.stale_age:
+            why.append(f'wrist point {est.age_wrist:.2f} s old')
+        if arm is None or self.p_ref is None:
+            why.append('no arm data')
+        elif np.linalg.norm(self.p_ref - arm['p']) > self.cp.hover_tol:
+            why.append(f'arm {100 * np.linalg.norm(self.p_ref - arm["p"]):.1f} cm off hover')
+        if self.dprof is None or not self.dprof.done(t) or self.fsm.time_in_state() < self.cp.settle_time:
+            why.append('settling at hover')
+        if not self.gripper.is_open() or self.gripper.toggles_in_flight:
+            why.append(f'jaws {self.gripper.state}')
+        ok_s, s_txt = self._scaling_ok(t)
+        if not ok_s:
+            why.append(f'robot speed scaling {s_txt} (slider / safety): not starting a catch')
+        T, note = approach_time(self.cp.standoff, self.ctrl.v_max, self.ctrl.a_max, self.omega,
+                                self.cp.swing_amplitude, self.cp.t_min, self.cp.t_max)
+        if T is None:
+            why.append(note)
+        else:
+            arrival = self.tracker.state(t + T)
+            if arrival.valid and not in_workspace(arrival.p, self.wmin, self.wmax, self.cp.workspace_min_radius):
+                why.append('grasp point at arrival outside the workspace')
+        self.T_go = T
+        if why:
+            return False, '; '.join(why)
+        return True, f'{note}, sigma {100 * float(np.max(est.sigma_pos())):.1f} cm'
+
+    def _close_check(self, t, est, arm):
+        if arm is None or self.dprof is None or self.p_ref is None:
+            return False, False, False, 'no arm data'
+        t_c = self.closep.contact_time
+        t_arr = self.dprof.t_arrival()
+        window = t + t_c >= t_arr - 1e-6
+        late = t > t_arr + self.closep.close_wait
+        if not window:
+            return False, False, late, ''
+        d_contact = self.dprof.at(t + t_c)[0]
+        e_now = self.p_ref - arm['p']
+        v_ref = getattr(self, '_v_ff', None)
+        rel = predicted_relative(d_contact, self.n, e_now, self.ctrl.kp, t_c,
+                                 None if v_ref is None else v_ref - arm['v'])
+        Sigma = self.tracker.state(t + t_c).P[:3, :3]
+        v_rel = est.v - arm['v']
+        ok, info = close_check(rel, Sigma, v_rel, arm['R'], self.axisf.axis(t), self.closep,
+                               self.cp.grasp_percentile, self.cp.rocket_length, self.cp.approach_axis,
+                               self.cp.closing_axis, self.cp.top_percentile)
+        self.close_info = info
+        return True, ok, late, close_text(info)
+
+    # ------------------------------------------------------------------ grasp checks
+    def _feed_checks(self, t, arm):
+        if arm is None:
+            self._tops, self._trips = [], []
+            return
+        R, p = arm['R'], arm['p']
+        for tm, top in self._tops:
+            p_tcp = R.T @ (top - p)
+            self.verify.add_wrist(tm, p_tcp)
+            if self.fsm.state in (BRAKE, HOLD):
+                self.slip.add(tm, p_tcp)
+        for tm, xy in self._trips:
+            if self.tracker.offset_ok():
+                self.verify.add_tripod(tm, float(np.linalg.norm(xy + self.tracker.offset - p[:2])))
+        self._tops, self._trips = [], []
+
+    # ------------------------------------------------------------------ one tick
+    def tick(self, t, dt, arm):
+        """arm = dict(p=tcp position, R=tcp rotation, v=tcp linear velocity) or None (stale arm data)."""
+        out = TickOut()
+        self.gripper.tick(t)
+        est = self.tracker.state(t)
+        self._feed_checks(t, arm)
+        verify_result = self.verify.update(t) if self.fsm.state == VERIFY else None
+        slipped = self.fsm.state in (BRAKE, HOLD) and self.slip.check(t)
+
+        state = self.fsm.state
+        inp = FsmV5Inputs(locked=est.locked, age_wrist=est.age_wrist, age_any=est.age_any,
+                          gripper=self.gripper.state, slipped=bool(slipped), commands=self.commands)
+        self.commands = []
+        if verify_result is not None:
+            inp.verify_result, inp.verify_reason = verify_result
+        if state == TRACK:
+            inp.go_ok, inp.go_reason = self._go_check(t, est, arm)
+            self.go_note = inp.go_reason
+        elif state == APPROACH:
+            inp.close_window, inp.close_ok, inp.close_late, inp.close_reason = self._close_check(t, est, arm)
+            if inp.close_reason:
+                self.close_note = inp.close_reason
+            inp.blind_expected = self.d < self.cp.blind_distance
+        if state in STOPPING and self.brake is not None:
+            t0, _, _, T_b, _ = self.brake
+            inp.brake_done = (t - t0 >= T_b) and (arm is None or np.linalg.norm(arm['v']) < 0.01)
+
+        for a in self.fsm.step(t, inp):
+            if a[0] == 'transition':
+                _, src, dst, reason = a
+                level = 'warn' if dst in (INSPECT, STOP) else 'info'
+                out.logs.append((level, f'[{src} -> {dst}] {reason}'))
+                self._enter(t, src, dst, est, arm, out)
+            elif a[0] == 'gripper':
+                if self.gripper.request(a[1], t):
+                    out.gripper.append(a[1])
+            elif a[0] == 'verify' and arm is not None:
+                self.region = top_jaw_region(self.cp.approach_axis, self.cp.closing_axis, arm['R'],
+                                             self.cp.grasp_percentile, self.cp.rocket_length, self.cp.top_percentile)
+                self.verify.start(t, self.region)
+
+        state = self.fsm.state
+        if state == STOP or arm is None:
+            self.ctrl.reset()
+            out.debug = self._debug(t, est, arm, out)
+            return out
+        p_ref, v_ff, R_ref, v_cap = self._reference(t, dt, state, arm)
+        if p_ref is None:
+            self.ctrl.reset()
+            out.debug = self._debug(t, est, arm, out)
+            return out
+        if np.linalg.norm(p_ref - arm['p']) > self.cp.capture_dist:
+            v_cap = min(v_cap or 1e9, self.cp.capture_speed)
+        v, w, _ = self.ctrl.step(dt, p_ref, v_ff, R_ref, arm['p'], arm['R'], v_cap=v_cap)
+        self.p_ref, self.R_ref = p_ref, R_ref
+        out.active, out.v, out.w, out.p_ref, out.R_ref = True, v, w, p_ref, R_ref
+        self._v_ff = v_ff
+        out.debug = self._debug(t, est, arm, out)
+        return out
+
+    def _enter(self, t, src, dst, est, arm, out):
+        if dst == TRACK:
+            d_now = self.d if src in (APPROACH, CLOSE, VERIFY) else self._current_d(est, arm)
+            self.dprof = StandoffProfile(t, d_now, self.cp.standoff, self.cp.back_time if abs(d_now - self.cp.standoff) > 1e-3 else 1e-3)
+            self.brake = None
+            if src == APPROACH and self.cp.tripod_mode == 'steer':
+                out.logs.append(('info', f'tripod: largest estimate jump on that approach {100 * self.max_tripod_jump:.1f} cm'))
+        elif dst == APPROACH:
+            self.max_tripod_jump = 0.0
+            self.dprof = StandoffProfile(t, self.d, 0.0, self.T_go)
+            if self.cp.tripod_mode != 'off':
+                out.logs.append(('info', f'tripod {self.cp.tripod_mode}: {self.tracker.offset_note()}'))
+        elif dst in STOPPING:
+            if src not in STOPPING or self.brake is None:
+                self._start_brake(t, arm)
+            if dst == BRAKE and self.region is not None:
+                self.slip.start(self.region)
+
+    def _reference(self, t, dt, state, arm):
+        """(p_ref, v_ff, R_ref, v_cap) for the current state."""
+        if state == SEARCH:
+            if self.search_p is None:
+                return None, None, None, None
+            return self.search_p, np.zeros(3), self.search_R, self.cp.search_speed
+        if state in STOPPING:
+            if self.brake is None:
+                self._start_brake(t, arm)
+            p, v, R = self._brake_ref(t)
+            return p, v, R, None
+        # following states
+        est = self.tracker.state(t + self.cp.lead)
+        age = est.age_wrist - self.cp.lead if est.valid else float('inf')
+        if state == TRACK and (not est.valid or min(age, est.age_any - self.cp.lead) > self.cp.lost_timeout):
+            # rocket lost: hold still, but finish backing off to hover (a skipped close ends with the camera
+            # too close to see anything; holding there would never find the rocket again)
+            if self.p_ref is None:
+                return None, None, None, None
+            if self._lost_anchor is None:
+                self._lost_anchor = (self.p_ref.copy(), self.d)
+            if self.n is None or self.dprof is None:
+                return self.p_ref, np.zeros(3), self.R_ref, None
+            d, ddot = self.dprof.at(t)
+            p0, d0 = self._lost_anchor
+            self.d = d
+            return p0 - (d - d0) * self.n, -ddot * self.n, self.R_ref, None
+        self._lost_anchor = None
+        if not est.valid:
+            return None, None, None, None
+        if state == TRACK:
+            self._update_n(est.p, dt)
+        if self.n is None:
+            self._update_n(est.p, dt)
+            if self.n is None:
+                return None, None, None, None
+        if self.dprof is None:
+            self.dprof = StandoffProfile(t, self.cp.standoff, self.cp.standoff, 1e-3)
+        d, ddot = self.dprof.at(t)
+        self.d = d
+        p = est.p - d * self.n
+        v = est.v - ddot * self.n
+        p, v, _ = clamp_to_workspace(p, v, self.wmin, self.wmax, self.cp.workspace_min_radius)
+        return p, v, self._rotation(self.n), None
+
+    # ------------------------------------------------------------------ logging
+    def _debug(self, t, est, arm, out):
+        nan3 = [float('nan')] * 3
+        info = self.close_info or {}
+        sc = self.scaling[1] if self.scaling is not None else float('nan')
+        return ([t, float(STATES.index(self.fsm.state))]
+                + (list(est.p) if est.valid else nan3) + (list(est.v) if est.valid else nan3)
+                + (list(est.sigma_pos()) if est.valid else nan3)
+                + (list(out.p_ref) if out.p_ref is not None else nan3)
+                + (list(getattr(self, '_v_ff', np.zeros(3))) if out.active else nan3)
+                + list(out.v)
+                + (list(arm['p']) if arm is not None else nan3) + (list(arm['v']) if arm is not None else nan3)
+                + [self.d, est.age_wrist, est.age_tripod, self.tracker.mean_nis('wrist'),
+                   self.tracker.mean_nis('tripod'), float(self.trip_diff[0]), float(self.trip_diff[1]),
+                   info.get('side', float('nan')), info.get('depth', float('nan')), info.get('along', float('nan')),
+                   float(not info.get('fail', [1])) if info else float('nan'), sc])
+
+    def status(self, t, arm):
+        est = self.tracker.state(t)
+        e = float('nan') if (arm is None or self.p_ref is None) else float(np.linalg.norm(self.p_ref - arm['p']))
+        s = (f'{self.fsm.state} | track {"locked" if est.locked else ("on" if est.valid else "--")} '
+             f'wrist age {min(est.age_wrist, 9.9):.2f}s')
+        if est.valid:
+            s += f' sigma {100 * float(np.max(est.sigma_pos())):.1f}cm |v| {np.linalg.norm(est.v):.2f}m/s'
+        s += f' | d {100 * self.d:.0f}cm |e| {100 * e:.1f}cm | jaws {self.gripper.state}'
+        s += f' | NIS wrist {self.tracker.mean_nis("wrist"):.1f} (3 ideal)'
+        if self.cp.tripod_mode != 'off':
+            s += (f' tripod {self.tracker.mean_nis("tripod"):.1f} (2 ideal), age {min(est.age_tripod, 9.9):.2f}s, '
+                  f'{self.tracker.offset_note()}')
+        if self.fsm.state == TRACK and self.go_note:
+            s += f' | go: {self.go_note}'
+        if self.fsm.state == APPROACH and self.close_note:
+            s += f' | close: {self.close_note}'
+        return s

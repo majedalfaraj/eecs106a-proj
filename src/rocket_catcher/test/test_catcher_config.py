@@ -1,4 +1,5 @@
-"""config/catcher.yaml -> main.py option defaults (no ROS: make_parser is lifted out of main.py with ast)."""
+"""config/catcher_v4.yaml -> main_v4.py and config/catcher.yaml -> main.py (v5) option defaults
+(no ROS: make_parser is lifted out of the main files with ast)."""
 import argparse
 import ast
 import os
@@ -8,11 +9,12 @@ import pytest
 from rocket_catcher.catcher_config import apply_config, load_defaults
 
 PKG = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CONFIG = os.path.join(PKG, 'config', 'catcher.yaml')
+CONFIG = os.path.join(PKG, 'config', 'catcher_v4.yaml')
+CONFIG_V5 = os.path.join(PKG, 'config', 'catcher.yaml')
 
 
-def make_parser():
-    src = open(os.path.join(PKG, 'rocket_catcher', 'main.py')).read()
+def make_parser(name='main_v4.py'):
+    src = open(os.path.join(PKG, 'rocket_catcher', name)).read()
     fn = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == 'make_parser')
     ns = {'argparse': argparse}
     exec(ast.get_source_segment(src, fn), ns)
@@ -62,3 +64,14 @@ def test_every_main_option_is_in_the_shipped_file():
     run_only = {'dry_run', 'print_velocities', 'config'}
     names = {a.dest for a in parser._actions if a.dest != 'help'} - run_only
     assert names <= set(load_defaults(CONFIG, parser)), names - set(load_defaults(CONFIG, parser))
+
+
+def test_v5_config_loads_and_covers_every_option():
+    parser = make_parser('main.py')
+    assert apply_config(parser, ['--config', CONFIG_V5]) == CONFIG_V5
+    a = parser.parse_args([])
+    assert a.grasp_percentile == 10.0 and a.closing_axis == '-x' and a.rocket_length == pytest.approx(0.165)
+    assert a.Kp == pytest.approx(3.3) and a.Ki == 0.0 and a.tripod_mode == 'steer'
+    run_only = {'dry_run', 'print_velocities', 'config'}
+    names = {x.dest for x in parser._actions if x.dest != 'help'} - run_only
+    assert names <= set(load_defaults(CONFIG_V5, parser)), names - set(load_defaults(CONFIG_V5, parser))
