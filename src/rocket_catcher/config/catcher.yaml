@@ -6,8 +6,8 @@
 # is derived in the module named next to it (sources in the module docstrings).
 
 # --- where to grab (catch_plan.py) ---
-grasp_percentile: 10.0    # % of the rocket length from the BOTTOM where the jaws aim (Majed, Dec 8: aim low so
-                          # the camera, 13 cm above the jaws, keeps the top in view). 10 % = 1.7 cm above the end
+grasp_percentile: 25.0    # % of the rocket length from the BOTTOM where the jaws aim (Majed, Dec 8: aim low so
+                          # the camera, 13 cm above the jaws, keeps the top in view). 25 % = 4.1 cm above the end (Dec 8 night)
 rocket_length: 0.165      # m, MEASURED (6.5 in)
 closing_axis: "-x"        # MEASURED: fingers move along grasp_tcp x (puts the camera above the jaws)
 approach_axis: z

@@ -506,7 +506,7 @@ def make_parser():
     p.add_argument('--print_velocities', action='store_true')
     p.add_argument('--color', type=str, default=None, help='push ~/rocket_profiles/<color>.yaml at startup')
     # where to grab
-    p.add_argument('--grasp_percentile', type=float, default=10.0, help='% of the rocket length from the bottom')
+    p.add_argument('--grasp_percentile', type=float, default=25.0, help='% of the rocket length from the bottom')
     p.add_argument('--rocket_length', type=float, default=0.165)
     p.add_argument('--approach_axis', type=str, default='z')
     p.add_argument('--closing_axis', type=str, default='-x')

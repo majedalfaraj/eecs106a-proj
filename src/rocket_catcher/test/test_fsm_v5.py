@@ -63,7 +63,7 @@ def test_after_the_toggle_anything_unclear_goes_to_inspect():
     assert f.state == INSPECT
     to_state(f, VERIFY)
     f.step(2.0, inp(gripper='closed', verify_result='unverified', verify_reason='nothing seen'))
-    assert f.state == INSPECT and f.stats['unverified'] == 1
+    assert f.state == RELEASE and f.stats['unverified'] == 1          # opens and retries by itself
 
 
 def test_close_then_verify_then_brake_hold_release():

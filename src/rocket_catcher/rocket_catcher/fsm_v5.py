@@ -5,7 +5,7 @@
       |   lost > hold   |  |            +--skipped / stale / no camera--> TRACK (backs off)    |
       +-----------------+  |                                                                   |
                            +<-- RELEASE (jaws open) <-- missed / slip / operator 'r' ----------+
-    VERIFY: held -> BRAKE -> HOLD;  missed -> RELEASE;  unverified -> INSPECT
+    VERIFY: held -> BRAKE -> HOLD;  missed or unverified -> RELEASE (opens, tracks again: automatic retry)
     CLOSE / VERIFY / RELEASE with the jaws in an unexpected state (toggle failed) -> INSPECT
     INSPECT: the arm brakes to a stop and waits: 'r' opens the jaws and tracks again, 'h' = it is holding.
     STOP from any state ('x').
@@ -137,8 +137,9 @@ class CatcherFsmV5:
                 self._go(RELEASE, f'missed: {inp.verify_reason}', actions)
             elif inp.verify_result == 'unverified':
                 self.stats['unverified'] += 1
-                self._go(INSPECT, f'unverified: {inp.verify_reason}. Look at the jaws: r = open and track again, '
-                                  f'h = it is holding', actions)
+                # lab Dec 8 (Majed): after a miss it sat in INSPECT with the jaws closed. Now it opens and tries
+                # again by itself (type h within the release if it is actually holding)
+                self._go(RELEASE, f'unverified: {inp.verify_reason}: opening and trying again', actions)
         elif s == BRAKE:
             if inp.slipped:
                 self._go(RELEASE, 'rocket slipped out while braking', actions)
@@ -156,7 +157,10 @@ class CatcherFsmV5:
                 self.stats['held'] += 1
                 self._go(HOLD, 'operator: it is holding', actions)
         elif s == RELEASE:
-            if gr == 'open':
+            if CMD_HELD in cmds:
+                self.stats['held'] += 1
+                self._go(HOLD, 'operator: it is holding', actions)
+            elif gr == 'open':
                 self._go(TRACK if inp.locked else SEARCH, 'jaws open', actions)
             elif gr == 'unknown' or self.time_in_state() > self.p.release_timeout:
                 self._go(INSPECT, f'jaws did not open ({gr})', actions)
