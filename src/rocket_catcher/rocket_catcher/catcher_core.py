@@ -67,7 +67,7 @@ class CoreParams:
     closing_axis: str = '-x'           # MEASURED (puts the camera above the jaws)
     standoff: float = 0.20             # m, hover distance d0 (camera ~0.33 m from the rocket)
     blind_distance: float = 0.07       # m, below this standoff the wrist depth is expected to drop out
-    lead: float = 0.05                 # s, the reference uses the estimate this far ahead (command delay)
+    lead: float = 0.15                 # s, the reference uses the estimate this far ahead (arm lag)
     t_min: float = 0.8                 # s, shortest move-in (trial setting; lower once contact error is small)
     t_max: float = 1.4                 # s, longest move-in worth trying
     back_time: float = 0.6             # s to back off to hover after a skipped close or a release
@@ -104,6 +104,10 @@ class CoreParams:
     back_check_time: float = 0.8     # s for that back-off
     look_time: float = 0.5           # s watching after it
     miss_dist: float = 0.06          # m, rocket seen farther than this from the jaws = missed
+    turn_speed: float = 1e9          # OFF (no gain in the sim, Dec 9). m/s, go when the rocket's predicted SIDEWAYS speed at arrival is below this
+                                     # (a turning point of a side swing; along the approach the push absorbs it)
+    turn_wait: float = 2.0           # s after the other go checks first passed (in this TRACK) without such a
+                                     # moment: go on the normal rule anyway
     amp_margin: float = 0.02           # m, added to the measured swing amplitude for the move-in budget
     amp_window: float = 2.0            # s (> one swing period, 1.8 s at 0.84 m), window of that measurement
 
@@ -164,6 +168,7 @@ class CatcherCore:
         self.turn_note = ''
         self._amps = []             # (t, swing amplitude) of the estimate
         self.bcheck = None          # BackoffCheck after a close
+        self._ready_since = None    # when the go check first passed everything but the timing
         self.back = None            # (t0, n) of the back-off after a close
 
     # ------------------------------------------------------------------ inputs
@@ -352,7 +357,21 @@ class CatcherCore:
         self.T_go = T
         if why:
             return False, '; '.join(why)
-        return True, f'{note}, sigma {100 * float(np.max(est.sigma_pos())):.1f} cm'
+        # timing: arrive when the rocket is near a turning point (it keeps tracking meanwhile)
+        if self._ready_since is None:
+            self._ready_since = t
+        arr = self.tracker.state(t + T, cap=False)
+        sp = 0.0
+        if arr.valid and self.n is not None:       # sideways speed (across the jaws); the push absorbs along-n motion
+            side = np.cross(UP, self.n)
+            sp = abs(float(arr.v @ side))
+        waited = t - self._ready_since
+        if sp > self.cp.turn_speed and waited < self.cp.turn_wait:
+            return False, f'waiting for a turning point (rocket {sp:.2f} m/s sideways at arrival, waited {waited:.1f} s)'
+        self._ready_since = None
+        when = (f'rocket {sp:.2f} m/s sideways at arrival' if sp <= self.cp.turn_speed
+                else f'no turning point in {self.cp.turn_wait:.0f} s, going anyway')
+        return True, f'{note}, {when}, sigma {100 * float(np.max(est.sigma_pos())):.1f} cm'
 
     def _close_check(self, t, est, arm):
         if arm is None or self.dprof is None or self.p_ref is None:
@@ -404,7 +423,9 @@ class CatcherCore:
         self._feed_checks(t, arm)
         verify_result = (self.bcheck.update(t) if (self.fsm.state == VERIFY and self.bcheck is not None)
                          else None)
-        slipped = self.fsm.state in (BRAKE, HOLD) and self.slip.check(t)
+        # no slip watch any more (lab Dec 8, 11:50 PM: it 'saw' a slip 0.18 s after the back-off check said held
+        # and dropped a real catch; a held rocket is too close for the camera to see). Held = held until 'r'.
+        slipped = False
 
         state = self.fsm.state
         inp = FsmV5Inputs(locked=est.locked, age_wrist=est.age_wrist, age_any=est.age_any,
@@ -470,6 +491,8 @@ class CatcherCore:
         return out
 
     def _enter(self, t, src, dst, est, arm, out):
+        if src == TRACK:
+            self._ready_since = None
         if dst == SEARCH or (dst in FOLLOW and src not in FOLLOW):
             self._start_blend(t, arm)
             self._filt = None

@@ -77,7 +77,7 @@ SPEED_SCALING_TOPIC = '/speed_scaling_state_broadcaster/speed_scaling'
 # (go, back-off, zero on a stop). Every command, zeros included, now ramps at this rate (whole vector scaled, so
 # the tcp keeps its direction). 6 rad/s^2 still faulted (11:24 PM, per-tick changes up to 8.7 rad/s^2 at
 # 0.8 m/s, 4 m/s^2); 2.5 goes with a_max 1 m/s^2 (~2 rad/s^2 at a 0.5 m lever). Raise both together.
-JOINT_ACC_MAX = 2.5
+JOINT_ACC_PER_A = 2.5      # joint acceleration cap = this x --a_max (rad/s^2 per m/s^2), so raising a_max raises both
 
 
 def stamp_s(stamp):
@@ -260,7 +260,7 @@ class RocketCatcherV5(Node):
         dt = min(max(now - self._t_sent, 0.002), 0.02)
         self._t_sent = now
         step = qdot - self._q_sent
-        k = float(np.max(np.abs(step))) / (JOINT_ACC_MAX * dt)
+        k = float(np.max(np.abs(step))) / (JOINT_ACC_PER_A * float(self.args.a_max) * dt)
         if k > 1.0:
             step = step / k
         self._q_sent = self._q_sent + step
@@ -269,7 +269,7 @@ class RocketCatcherV5(Node):
         self._velocity_pub.publish(Float64MultiArray(data=self._q_sent.tolist()))
 
     def send_zero(self):
-        """Zero joint speeds, reached at JOINT_ACC_MAX (call every tick; ramp_to_zero blocks until stopped)."""
+        """Zero joint speeds, reached at the joint acceleration cap (call every tick; ramp_to_zero blocks until stopped)."""
         self.send_velocity(np.zeros(6))
 
     def ramp_to_zero(self, timeout=1.0):
@@ -513,7 +513,7 @@ def make_parser():
     # approach
     p.add_argument('--standoff', type=float, default=0.20, help='m, hover distance')
     p.add_argument('--blind_distance', type=float, default=0.07, help='m, standoff where wrist depth drops out')
-    p.add_argument('--lead', type=float, default=0.05, help='s, reference uses the estimate this far ahead')
+    p.add_argument('--lead', type=float, default=0.15, help='s, reference uses the estimate this far ahead')
     p.add_argument('--t_min', type=float, default=1.2, help='s, shortest move-in')
     p.add_argument('--t_max', type=float, default=2.0, help='s, longest move-in worth trying')
     p.add_argument('--back_time', type=float, default=0.6)

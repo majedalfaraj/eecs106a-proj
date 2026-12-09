@@ -16,7 +16,7 @@ approach_axis: z
 standoff: 0.20            # m, hover distance (camera ~0.33 m from the rocket, above the D435i minimum depth)
 blind_distance: 0.07      # m, wrist depth expected to drop out below this standoff (848x480 min-Z 0.195 m
                           # minus the camera's 0.126 m to the jaw axis)
-lead: 0.05                # s, reference uses the estimate this far ahead (command delay)
+lead: 0.15                # s, reference uses the estimate this far ahead (arm lag; was 0.05, always behind)
 t_min: 1.2                # s, shortest move-in (SAFE START Dec 8 night; lower once it catches)
 t_max: 2.0                # s, longest move-in worth trying
 back_time: 0.6            # s to back off to hover after a skipped close / release

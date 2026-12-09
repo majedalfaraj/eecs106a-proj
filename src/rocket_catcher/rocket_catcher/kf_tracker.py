@@ -416,15 +416,16 @@ class GraspTracker:
         return bool(s.inited and s.n_upd >= self.p.lock_min_updates and s.t_start is not None
                     and t - s.t_start >= self.p.lock_time)
 
-    def state(self, t):
-        """Estimate at time t (t >= newest stamp: predicted; capped at max_predict past the newest point)."""
+    def state(self, t, cap=True):
+        """Estimate at time t (t >= newest stamp: predicted; capped at max_predict past the newest point unless
+        cap is False: the go timing looks a whole move-in ahead)."""
         s = self._cur
         out = TrackState()
         if not s.inited:
             return out
         h = float(t) - s.t
-        capped = h > self.p.max_predict
-        h = min(max(h, 0.0), self.p.max_predict)
+        capped = cap and h > self.p.max_predict
+        h = min(max(h, 0.0), self.p.max_predict) if cap else max(h, 0.0)
         x, P = self.model.predict(s.x, s.P, h)
         out.valid = True
         out.locked = self.locked(t)
