@@ -322,6 +322,13 @@ class RocketCatcherV5(Node):
             arm = self.arm_state(self.now_s())
         self.core.set_search_pose(arm['p'], arm['R'])
         self.get_logger().info(f'Start (search) pose of grasp_tcp: {np.round(arm["p"], 3).tolist()}')
+        _, s_min0 = dls_joint_velocities(np.asarray(jfs.spatial_jacobian(UR7E_TWISTS, arm['q']), dtype=float),
+                                         np.zeros(6))
+        self.get_logger().info('Start joints (deg): ' + ' '.join(f'{np.degrees(x):.0f}' for x in arm['q'])
+                               + f' | {joint_text(arm["q"], s_min0)}')
+        if s_min0 < 0.06:
+            self.get_logger().warn(f'Start pose is close to a singularity (s_min {s_min0:.2f}, want > 0.06): '
+                                   'small moves need big joint moves. Free-drive the wrist into a more bent pose')
         self.get_logger().info('/catcher/debug fields: ' + ' '.join(DEBUG_FIELDS))
         t_prev = self.now_s()
         last_log = last_pub = 0.0

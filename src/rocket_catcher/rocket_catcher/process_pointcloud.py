@@ -9,9 +9,12 @@
 #     centroid + optional PCA axis, and a push-back of the visible surface onto the body axis;
 #   * only the color inliers are transformed to base_link (numpy R p + t with the same TF) instead of
 #     do_transform_cloud on the whole cloud (~400k points per frame), for speed;
-#   * the TF is looked up at the cloud stamp (tf_at_stamp, falls back to the latest TF like the lab),
-#     because the camera moves with the arm while it tracks (ASSUMPTION: worth it; set false to get
-#     exactly the lab's Time() lookup);
+#   * the TF is looked up at the cloud stamp (tf_at_stamp), because the camera moves with the arm while it
+#     tracks. The TF listener runs on its own thread (as in main): on the node's executor it waited behind
+#     this ~50 ms callback, the lookup at the stamp failed and the old fallback to the latest TF put the
+#     rocket where the camera was at another time, so a still rocket seemed to move with the arm and the arm
+#     chased its own motion (lab Dec 8, 10:50 PM). Now a frame whose TF at the stamp is missing is dropped
+#     (set tf_at_stamp false to get exactly the lab's Time() lookup);
 #   * outputs: /rocket_pose (centroid), /rocket_top (top end), /rocket_axis (PCA axis, only when the
 #     cloud is elongated), /rocket_points (inliers) and /rocket_markers + /filter_planes;
 #   * tripod camera (bringup tripod:=true runs a second copy): cloud_topic picks the camera, topic_prefix
@@ -94,7 +97,9 @@ class RealSensePCSubscriber(Node):
         self.bounds_pub = self.create_publisher(MarkerArray, prefix + '/filter_planes', 1)
 
         self.tf_buffer = Buffer()
-        self.tf_listener = TransformListener(self.tf_buffer, self)
+        # node None: tf2 makes its own node + thread (passing self would move this node to that thread)
+        self.tf_listener = TransformListener(self.tf_buffer, None, spin_thread=True)
+        self._tf_dropped = 0
 
         # Subscribers
         self.pc_sub = self.create_subscription(
@@ -114,13 +119,18 @@ class RealSensePCSubscriber(Node):
         self.get_logger().info("Subscribed to PointCloud2 topic and marker publisher ready")
 
     def lookup(self, source_frame, stamp):
-        """TF target <- source at the cloud stamp (short wait), else the latest one (lab 5: Time())."""
+        """TF target <- source at the cloud stamp (short wait; raises if missing), or the latest one when
+        tf_at_stamp is false (lab 5: Time())."""
         if self.tf_at_stamp:
             try:
                 return self.tf_buffer.lookup_transform(self.target_frame, source_frame, Time.from_msg(stamp),
-                                                       timeout=Duration(seconds=0.03))
+                                                       timeout=Duration(seconds=0.05))
             except TransformException:
-                pass
+                self._tf_dropped += 1
+                self.get_logger().warn(f'No TF at the cloud stamp: frame dropped ({self._tf_dropped} so far). '
+                                       'Many of these: is the camera clock (stamp) far from the ROS clock?',
+                                       throttle_duration_sec=2.0)
+                raise
         return self.tf_buffer.lookup_transform(self.target_frame, source_frame, Time())
 
     def pointcloud_callback(self, msg: PointCloud2):
