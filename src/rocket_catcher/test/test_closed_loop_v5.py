@@ -92,5 +92,5 @@ def test_a_slow_arm_makes_the_close_check_skip():
     runs = [episode(s, arm_lag=0.25) for s in range(8)]
     skipped = sum(r['stats']['skipped'] for r in runs)
     closed = [r for r in runs if r['closed']]
-    assert skipped >= 6
+    assert skipped >= 2                    # (since Dec 8 night it commits to every go, so it skips less)
     assert sum(r['caught'] for r in closed) >= 0.5 * len(closed)

@@ -50,7 +50,7 @@ def test_blind_end_of_the_approach_is_expected_but_bounded():
     f.step(1.0, inp(age_wrist=0.4, age_any=0.4, blind_expected=True))
     assert f.state == APPROACH                         # inside the blind zone: keep going on the prediction
     f.step(1.1, inp(age_wrist=0.4, age_any=0.4, blind_expected=False))
-    assert f.state == TRACK                            # stale BEFORE the blind zone: back off
+    assert f.state == APPROACH                         # stale before the blind zone: commits (lab Dec 8)
     to_state(f, APPROACH)
     f.step(1.2, inp(age_wrist=1.1, age_any=1.1, blind_expected=True))
     assert f.state == TRACK                            # nothing from either camera for > blind_max

@@ -117,9 +117,9 @@ class CatcherFsmV5:
             elif inp.age_any > self.p.blind_max:
                 self.stats['aborted'] += 1
                 self._go(TRACK, f'no usable point from either camera for {inp.age_any:.2f} s', actions)
-            elif inp.age_any > self.p.stale_age and not inp.blind_expected:
-                self.stats['aborted'] += 1
-                self._go(TRACK, f'rocket estimate stale ({inp.age_any:.2f} s) before the blind zone', actions)
+            # (no abort on a merely stale estimate any more: lab Dec 8 it backed out of 6 go's within 0.3 s on
+            # 0.25 s detection gaps, and the reversals ended in a protective stop. Once it goes it commits:
+            # it keeps going on the prediction and the close check decides at the end)
         elif s == CLOSE:
             if gr not in ('closing', 'closed'):
                 self._go(INSPECT, f'jaws are {gr!r} after the close toggle (service failed?)', actions)

@@ -77,8 +77,10 @@ class CoreParams:
     capture_speed: float = 0.30        # m/s cap while the arm is > capture_dist from the reference
     capture_dist: float = 0.10
     brake_decel: float = 0.5           # m/s^2 (peak force on the rocket = mass * this)
-    hover_tol: float = 0.03            # m, arm within this of the hover reference to go
-    settle_time: float = 0.3           # s at hover before a go
+    hover_tol: float = 0.06            # m, arm within this of the hover reference to go (0.03 never let a
+                                       # swinging rocket go: the arm trails it by a few cm)
+    go_age: float = 0.4                # s, newest wrist point younger than this to go
+    settle_time: float = 0.15          # s at hover before a go
     lost_timeout: float = 0.3          # s, TRACK holds still when the wrist estimate is older
     min_speed_scaling: float = 0.9     # robot speed scaling below this: no new catch
     n_tau: float = 0.3                 # s, low-pass of the approach direction in TRACK
@@ -312,7 +314,7 @@ class CatcherCore:
         why = []
         if not est.locked:
             why.append('not locked')
-        if est.age_wrist >= self.fp.stale_age:
+        if est.age_wrist >= self.cp.go_age:
             why.append(f'wrist point {est.age_wrist:.2f} s old')
         if arm is None or self.p_ref is None:
             why.append('no arm data')
@@ -327,8 +329,10 @@ class CatcherCore:
         ok_s, s_txt = self._scaling_ok(t)
         if not ok_s:
             why.append(f'robot speed scaling {s_txt} (slider / safety): not starting a catch')
+        # the move-in budget no longer reserves speed for the swing (lab Dec 8: it only ever went for a still
+        # rocket): T from the move-in alone; the feedforward follows the swing on top, clipped at v_max
         T, note = approach_time(self.cp.standoff + self.cp.push_through, self.ctrl.v_max, self.ctrl.a_max, self.omega,
-                                self._swing_amplitude(t, est), self.cp.t_min, self.cp.t_max)
+                                0.0, self.cp.t_min, self.cp.t_max)
         if T is None:
             why.append(note)
         else:

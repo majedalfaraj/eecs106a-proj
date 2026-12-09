@@ -126,6 +126,13 @@ class RealSensePCSubscriber(Node):
                 return self.tf_buffer.lookup_transform(self.target_frame, source_frame, Time.from_msg(stamp),
                                                        timeout=Duration(seconds=0.05))
             except TransformException:
+                try:     # the newest TF is fine if it is within 40 ms of the stamp (< 1 cm at 0.25 m/s)
+                    tf = self.tf_buffer.lookup_transform(self.target_frame, source_frame, Time())
+                    dt = abs((Time.from_msg(tf.header.stamp) - Time.from_msg(stamp)).nanoseconds) * 1e-9
+                    if dt <= 0.04:
+                        return tf
+                except TransformException:
+                    pass
                 self._tf_dropped += 1
                 self.get_logger().warn(f'No TF at the cloud stamp: frame dropped ({self._tf_dropped} so far). '
                                        'Many of these: is the camera clock (stamp) far from the ROS clock?',
