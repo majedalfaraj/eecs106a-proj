@@ -86,6 +86,31 @@ JOINT_ACC_PER_A = 2.5      # joint acceleration cap = this x --a_max (rad/s^2 pe
 # gains (TickOut.speed_gain / accel_gain); the joint speed and acceleration caps go up by the same factors, the
 # acceleration cap at most to this (well under the ~6 rad/s^2 that faulted)
 JOINT_ACC_BOOST_MAX = 4.0  # rad/s^2
+# Dec 9, 4:30 PM (C306A3 while backing off in a stretched pose, shoulder + elbow at the cap for many ticks): the big
+# joints (pan, lift, elbow: most inertia) get this share of the acceleration cap, and one command never changes
+# by more than cap x JOINT_DT_MAX however late the tick (3.0 x 0.016 = 0.048 rad/s ran fine; 0.064 faulted)
+JOINT_ACC_SHARE = np.array([0.8, 0.8, 0.8, 1.0, 1.0, 1.0])
+JOINT_DT_MAX = 0.016       # s
+# near a singularity small tool motions need big joint motions: below SING_SLOW the joint command is scaled down,
+# linearly to SING_SCALE_MIN at SING_FLOOR (the run that faulted sat at s_min 0.14; normal poses 0.17-0.21)
+SING_SLOW, SING_FLOOR, SING_SCALE_MIN = 0.15, 0.06, 0.4
+
+
+def singular_scale(s_min):
+    """1 above SING_SLOW, down to SING_SCALE_MIN at SING_FLOOR and below."""
+    x = (float(s_min) - SING_FLOOR) / (SING_SLOW - SING_FLOOR)
+    return float(min(1.0, max(SING_SCALE_MIN, SING_SCALE_MIN + (1.0 - SING_SCALE_MIN) * x)))
+
+
+def ramp_step(q_prev, q_target, acc_cap, dt):
+    """Next joint command: q_target, or the step toward it scaled (whole vector) so no joint changes by more
+    than acc_cap x JOINT_ACC_SHARE x dt, with dt clamped to [0.002, JOINT_DT_MAX]."""
+    dt = min(max(float(dt), 0.002), JOINT_DT_MAX)
+    step = np.asarray(q_target, dtype=float) - np.asarray(q_prev, dtype=float)
+    k = float(np.max(np.abs(step) / (acc_cap * JOINT_ACC_SHARE * dt)))
+    if k > 1.0:
+        step = step / k
+    return np.asarray(q_prev, dtype=float) + step
 
 
 def stamp_s(stamp):
@@ -237,14 +262,19 @@ class RocketCatcherV5(Node):
         qc = np.array([h[1] for h in self._hist])
         qm = np.array([h[4] for h in self._hist])
         j = int(np.argmax(np.max(np.abs(qc), axis=0)))
-        acc = np.abs(np.diff(qc, axis=0)).max(axis=0) / 0.01 if len(qc) > 1 else np.zeros(6)
+        step = np.abs(np.diff(qc, axis=0)).max(axis=0) if len(qc) > 1 else np.zeros(6)   # rad/s per command
+        ts = np.array([h[0] for h in self._hist])
+        acc = ((np.abs(np.diff(qc, axis=0)) / np.maximum(np.diff(ts), 1e-3)[:, None]).max(axis=0)
+               if len(qc) > 1 else np.zeros(6))
         self.get_logger().error(
             f'ROBOT STOPPED ({why}). Last 1 s: tcp speed command up to {max(h[2] for h in self._hist):.2f} m/s, '
             f'turn {np.degrees(max(h[3] for h in self._hist)):.0f} deg/s; joint speed command up to '
             f'{np.degrees(np.max(np.abs(qc))):.0f} deg/s ({JOINT_NAMES[j]}), measured up to '
             f'{np.degrees(np.max(np.abs(qm))):.0f} deg/s; per joint cmd deg/s: '
             + ' '.join(f'{np.degrees(x):.0f}' for x in np.max(np.abs(qc), axis=0))
-            + '; largest per-tick change deg/s^2: ' + ' '.join(f'{np.degrees(x):.0f}' for x in acc)
+            + '; largest change per command rad/s (0.048 ran fine, 0.064 faulted): '
+            + ' '.join(f'{x:.3f}' for x in step)
+            + '; largest acceleration rad/s^2: ' + ' '.join(f'{x:.1f}' for x in acc)
             + '. Compare with the pendant limits and read its log tab for the exact reason')
 
     # ------------------------------------------------------------------ lab 7 helpers
@@ -271,13 +301,9 @@ class RocketCatcherV5(Node):
             return
         qdot = cap_joint_speeds(qdot, self.joint_speed_cap())
         now = time.monotonic()
-        dt = min(max(now - self._t_sent, 0.002), 0.02)
+        dt = now - self._t_sent
         self._t_sent = now
-        step = qdot - self._q_sent
-        k = float(np.max(np.abs(step))) / (self.joint_acc_cap() * dt)
-        if k > 1.0:
-            step = step / k
-        self._q_sent = self._q_sent + step
+        self._q_sent = ramp_step(self._q_sent, qdot, self.joint_acc_cap(), dt)
         if self.args.print_velocities:
             print(self._q_sent)
         self._velocity_pub.publish(Float64MultiArray(data=self._q_sent.tolist()))
@@ -378,7 +404,7 @@ class RocketCatcherV5(Node):
 
     def open_gripper_for_pose(self):
         """--pose: make sure the jaws are OPEN without blindly toggling them (Majed, Dec 9).
-        1. an explicit open-only gripper service, if the driver has one -> call it;
+        1. an explicit open service (a 'grip' + 'open' Trigger, else the lab's /reset_gripper) -> call it;
         2. else the last state main recorded (~/.rocket_gripper_state, written on every toggle, using the
            gripper's own answer text when it says opened/closed): toggle ONLY if it says closed;
         3. unknown -> do nothing and say how to open by hand."""
@@ -392,9 +418,10 @@ class RocketCatcherV5(Node):
             ok = False
             if cli.wait_for_service(timeout_sec=3.0):
                 fut = cli.call_async(Trigger.Request())
-                rclpy.spin_until_future_complete(self, fut, timeout_sec=5.0)
+                rclpy.spin_until_future_complete(self, fut, timeout_sec=8.0)
                 ok = fut.done() and fut.result() is not None and fut.result().success
-            log.info(f'--pose: gripper opened with {name}' if ok else f'--pose: {name} failed')
+            log.info(f'--pose: gripper opened with {name}' if ok else
+                     f'--pose: {name} failed or timed out: falling back to the recorded jaw state')
             if ok:
                 write_jaw_record('open')
                 self.core.gripper.state = 'open'
@@ -652,6 +679,7 @@ class RocketCatcherV5(Node):
                     self.get_logger().error(f'STOPPING: {why}. Free-drive the arm back to a normal pose (gripper '
                                             'level, pointing at the rocket, camera on top) and start main again')
                     break
+                qdot = qdot * singular_scale(s_min)
                 if self.args.dry_run:
                     self.send_zero()
                 else:

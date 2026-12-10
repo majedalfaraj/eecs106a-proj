@@ -125,3 +125,7 @@ def test_find_open_service_ignores_the_toggle():
     svc = [('/toggle_gripper', ['std_srvs/srv/Trigger']), ('/set_io', ['ur_msgs/srv/SetIO'])]
     assert find_open_service(svc) is None
     assert find_open_service(svc + [('/gripper/open', ['std_srvs/srv/Trigger'])]) == '/gripper/open'
+    reset = ('/reset_gripper', ['std_srvs/srv/Trigger'])
+    assert find_open_service(svc + [reset]) == '/reset_gripper'
+    assert find_open_service(svc + [reset, ('/gripper/open', ['std_srvs/srv/Trigger'])]) == '/gripper/open'
+    assert find_open_service(svc + [('/reset_gripper', ['std_srvs/srv/Empty'])]) is None

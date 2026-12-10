@@ -163,12 +163,18 @@ def write_jaw_record(state, path=GRIPPER_STATE_FILE):
 
 def find_open_service(services):
     """An explicit open-only gripper service (std_srvs/Trigger, name with 'grip' and 'open', not a toggle)
-    from node.get_service_names_and_types(), or None."""
+    from node.get_service_names_and_types(), else the lab gripper's /reset_gripper (ur7e_utils enable_gripper:
+    "Resetting gripper to open state"), else None."""
+    reset = None
     for name, types in services:
         n = name.lower()
-        if 'grip' in n and 'open' in n and 'toggle' not in n and 'std_srvs/srv/Trigger' in types:
+        if 'std_srvs/srv/Trigger' not in types or 'grip' not in n or 'toggle' in n:
+            continue
+        if 'open' in n:
             return name
-    return None
+        if 'reset' in n:
+            reset = name
+    return reset
 
 
 # ----------------------------------------------------------------------------- jaw region (3D)

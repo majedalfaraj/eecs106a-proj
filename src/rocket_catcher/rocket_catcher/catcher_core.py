@@ -40,7 +40,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .catch_plan import (AxisFilter, CloseParams, PushProfile, StandoffProfile, approach_time, close_check,
-                         close_text, grasp_point_from_top, predicted_relative, quintic, quintic_rate, UP)
+                         close_text, grasp_point_from_top, predicted_relative, quintic, quintic_rate, UP,
+                         QUINTIC_PEAK_A, QUINTIC_PEAK_V)
 from .controller_v5 import CartesianController
 from .fsm import GripperModel, SlipWatch
 from .fsm_v5 import (APPROACH, BRAKE, CLOSE, HOLD, INSPECT, RELEASE, SEARCH, STATES, STOP, TRACK, VERIFY,
@@ -71,7 +72,8 @@ class CoreParams:
     lead: float = 0.15                 # s, the reference uses the estimate this far ahead (arm lag)
     t_min: float = 1.2                 # s, shortest move-in (main default; 0.9 faulted C306A3 in the lab, Dec 9)
     t_max: float = 1.4                 # s, longest move-in worth trying
-    back_time: float = 0.6             # s to back off to hover after a skipped close or a release
+    back_time: float = 0.6             # s, SHORTEST back-off to hover after a skipped close or a release
+    back_margin: float = 0.8           # the back-off's peak speed / acceleration <= this x v_max / a_max
     swing_amplitude: float = 0.10      # m, A for the motion budget (same as TrackerParams)
     line_length: float = 0.84          # m
     search_speed: float = 0.15         # m/s cap going home
@@ -571,7 +573,7 @@ class CatcherCore:
             self.turn_note = ''
         if dst == TRACK:
             d_now = self.d if src in (APPROACH, CLOSE, VERIFY) else self._current_d(est, arm)
-            self.dprof = StandoffProfile(t, d_now, self.cp.standoff, self.cp.back_time if abs(d_now - self.cp.standoff) > 1e-3 else 1e-3)
+            self.dprof = StandoffProfile(t, d_now, self.cp.standoff, self._back_duration(d_now))
             self.brake = None
             if src == APPROACH and self.cp.tripod_mode == 'steer':
                 out.logs.append(('info', f'tripod: largest estimate jump on that approach {100 * self.max_tripod_jump:.1f} cm'))
@@ -585,6 +587,18 @@ class CatcherCore:
                 self._start_brake(t, arm)
             if dst == BRAKE and self.region is not None:
                 self.slip.start(self.region)
+
+    def _back_duration(self, d_now):
+        """Time to go from standoff d_now back to hover: at least back_time, and long enough that the quintic's
+        peak speed / acceleration stay inside back_margin x the hover v_max / a_max (lab Dec 9, 4:30 PM: an
+        approach given up 4 cm past the rocket backed 24 cm in a fixed 0.6 s = 0.75 m/s, 3.8 m/s^2 peak, the
+        controller sat saturated in a stretched pose and the UR faulted C306A3)."""
+        dd = abs(float(d_now) - self.cp.standoff)
+        if dd <= 1e-3:
+            return 1e-3
+        v = self.cp.back_margin * self._v_base
+        a = self.cp.back_margin * self._a_base
+        return max(self.cp.back_time, QUINTIC_PEAK_V * dd / v, math.sqrt(QUINTIC_PEAK_A * dd / a))
 
     def _reference(self, t, dt, state, arm):
         """(p_ref, v_ff, R_ref, v_cap) for the current state."""
@@ -621,7 +635,10 @@ class CatcherCore:
             self.d = d
             # Dec 9 (lab: lost a hand-moved rocket, held still, went home and never saw it again): after
             # lost_back_after, back off lost_back along -n for a wider view; the lost_hold timer is unchanged
-            s = (t - t_lost - self.cp.lost_back_after) / max(self.cp.lost_back_time, 1e-6)
+            # (starts only once the back-off to hover is finished: the two never add up, lab Dec 9 4:30 PM)
+            t_back = max(t_lost + self.cp.lost_back_after,
+                         self.dprof.t_arrival() if hasattr(self.dprof, "t_arrival") else t_lost)
+            s = (t - t_back) / max(self.cp.lost_back_time, 1e-6)
             s = min(max(s, 0.0), 1.0)
             back = self.cp.lost_back * min_jerk(s)
             back_rate = self.cp.lost_back * min_jerk_rate(s, max(self.cp.lost_back_time, 1e-6))
