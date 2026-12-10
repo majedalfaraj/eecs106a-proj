@@ -70,7 +70,7 @@ def test_v5_config_loads_and_covers_every_option():
     parser = make_parser('main.py')
     assert apply_config(parser, ['--config', CONFIG_V5]) == CONFIG_V5
     a = parser.parse_args([])
-    assert a.grasp_percentile == 25.0 and a.closing_axis == '-x' and a.rocket_length == pytest.approx(0.165)
+    assert a.grasp_percentile == 50.0 and a.closing_axis == '-x' and a.rocket_length == pytest.approx(0.165)
     assert a.Kp == pytest.approx(3.3) and a.Ki == 0.0 and a.tripod_mode == 'steer'
     run_only = {'dry_run', 'print_velocities', 'config'}
     names = {x.dest for x in parser._actions if x.dest != 'help'} - run_only
